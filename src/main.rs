@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use app::{App, Mode};
+use app::{Abort, App, Mode};
 use format::Format;
 
 const USAGE: &str = "usage: marginal [--dump-blocks] [--raw] [--result[=]PATH] \
@@ -541,6 +541,9 @@ fn say(msg: &str) {
 /// human's verdict, so only a quit writes `final: true` and grades 0/1; the
 /// rest write what there is with `final: false` and exit 2.
 fn finish(app: &App, result: Option<&str>, end: &End) -> (String, u8) {
+    if matches!(end, End::Aborted) {
+        return (String::new(), abandon(result));
+    }
     let mut failed = false;
     if let Some(path) = result {
         if let Err(e) = write_atomic(path, &result_json(app, end.is_quit())) {
@@ -563,6 +566,22 @@ fn finish(app: &App, result: Option<&str>, end: &End) -> (String, u8) {
     (feedback, code)
 }
 
+/// The ending for `Q`. The autosave may already have left a `final: false`
+/// snapshot, which launchers hand back as an interrupted review — exactly what
+/// an abort must not do — so it is removed. Exit 2 and no file is the existing
+/// "no verdict" contract; an empty `final: true` would read as approval.
+fn abandon(result: Option<&str>) -> u8 {
+    if let Some(path) = result {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => say(&format!("aborted, but cannot remove {path}: {e}")),
+        }
+    }
+    say("aborted: nothing sent");
+    2
+}
+
 /// How often the loop looks up from waiting for input: to notice a signal, and
 /// a terminal that is no longer there. Idle ticks draw nothing.
 const TICK: Duration = Duration::from_millis(200);
@@ -571,6 +590,8 @@ const TICK: Duration = Duration::from_millis(200);
 #[derive(Debug)]
 enum End {
     Quit,
+    /// `Q`: the human's own, and deliberately not a verdict.
+    Aborted,
     /// SIGTERM, SIGHUP or SIGINT, by number.
     Signal(usize),
     /// A draw or a read failed, or the terminal hung up.
@@ -585,7 +606,7 @@ impl End {
 
     fn reason(&self) -> Option<String> {
         match self {
-            Self::Quit => None,
+            Self::Quit | Self::Aborted => None,
             Self::Signal(n) => Some(format!("stopped by {}", signal_name(*n))),
             Self::Failed(e) => Some(format!("terminal failed: {e}")),
             Self::Panicked => Some("internal error (panic)".into()),
@@ -677,6 +698,9 @@ fn run_loop(
                 Ok(None) if screen.alive() => {}
                 Ok(None) => return End::Failed(io::Error::other("the terminal went away")),
                 Err(e) => return End::Failed(e),
+            }
+            if app.abort == Abort::Yes {
+                return End::Aborted;
             }
             if app.quit {
                 return End::Quit;
@@ -849,6 +873,10 @@ fn handle_key(app: &mut App, k: KeyEvent) {
     // to the unmodified bindings, so `Super-x` removed an annotation exactly as
     // `M-x` did.
     let unbound = !ctrl && !(k.modifiers - KeyModifiers::SHIFT).is_empty();
+    let abort_armed = app.abort == Abort::Armed;
+    if abort_armed {
+        app.abort = Abort::No;
+    }
 
     match app.mode {
         // Readline bindings, as bash has trained everyone to expect.
@@ -963,6 +991,7 @@ fn handle_key(app: &mut App, k: KeyEvent) {
             KeyCode::PageDown => app.page(1, false),
             KeyCode::PageUp => app.page(-1, false),
             KeyCode::Char('q') => app.quit = true,
+            KeyCode::Char('Q') => app.request_abort(abort_armed),
             KeyCode::Char('j') | KeyCode::Down => app.move_line(1),
             KeyCode::Char('k') | KeyCode::Up => app.move_line(-1),
             KeyCode::Char('h') | KeyCode::Left => app.move_char(-1),
@@ -1491,6 +1520,49 @@ mod tests {
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.annotations.len(), 1, "setup failed");
         app
+    }
+
+    /// `Q` sits one shift away from `q` and throws away work nothing brings
+    /// back, so over annotations it asks first — and anything in between is a
+    /// change of mind, not half of a confirmation.
+    #[test]
+    fn abort_needs_a_second_q_in_a_row_once_something_is_annotated() {
+        let mut app = App::open("t.md".into(), DOC, Format::Markdown);
+        handle_key(&mut app, key('Q', KeyModifiers::SHIFT));
+        assert!(
+            app.abort == Abort::Yes && app.quit,
+            "nothing to lose, so no question"
+        );
+
+        let mut app = annotated();
+        handle_key(&mut app, key('Q', KeyModifiers::SHIFT));
+        assert!(!app.quit, "the first Q discarded annotations");
+        assert!(app.status.contains("Q again"), "{}", app.status);
+        handle_key(&mut app, key('j', KeyModifiers::NONE));
+        handle_key(&mut app, key('Q', KeyModifiers::SHIFT));
+        assert!(!app.quit, "a key in between must disarm it");
+        handle_key(&mut app, key('Q', KeyModifiers::SHIFT));
+        assert!(app.abort == Abort::Yes && app.quit);
+    }
+
+    /// The autosave has already put a `final: false` snapshot on disk, which a
+    /// launcher hands back as an interrupted review. An abort that left it
+    /// would send exactly what the human chose not to.
+    #[test]
+    fn an_abort_removes_the_autosave_and_prints_nothing() {
+        let out = scratch("abort").join("out.json");
+        let path = out.to_str().unwrap();
+        let mut app = annotated();
+        let mut save = Autosave::new(&App::open("t.md".into(), DOC, Format::Markdown), Some(path));
+        save.after_event(&mut app);
+        assert!(out.exists(), "setup: the autosave wrote nothing");
+
+        let (feedback, code) = finish(&app, Some(path), &End::Aborted);
+        assert_eq!((feedback.as_str(), code), ("", 2));
+        assert!(!out.exists(), "the snapshot survived the abort");
+
+        // Nothing saved yet is not an error.
+        assert_eq!(finish(&app, Some(path), &End::Aborted).1, 2);
     }
 
     fn peeking() -> App {

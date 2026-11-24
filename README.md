@@ -559,7 +559,7 @@ mode change is shown as `mode 100644 → 100755` under the file heading.
 | `$` / `#` | next / previous uncommented **step** of a numbered list, by the same rules |
 | `Esc` | drop the selection |
 | `?` | every key on this list, grouped, over the source view — `j`/`k` scroll, `?`/`Esc`/`q` close |
-| `q`, `C-c` | quit |
+| `q`, `C-c` / `Q` | quit / abort: quit and send nothing — no result file, no feedback, exit `2`. With annotations the first `Q` only asks; a second one straight after discards them |
 
 The `?` overlay is drawn from a table in `src/help.rs`, and a test reads this
 table and fails when the two list different keys — add a binding to one and

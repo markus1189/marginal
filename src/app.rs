@@ -143,6 +143,17 @@ pub struct Outcome {
     pub feedback_markdown: String,
 }
 
+/// `Q`: quit without a verdict, nothing written and nothing printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Abort {
+    No,
+    /// The first `Q` over committed annotations only asks. Any other key
+    /// disarms it, so the second `Q` has to follow straight on.
+    Armed,
+    /// Set together with `quit`.
+    Yes,
+}
+
 pub struct App {
     pub path: String,
     /// Overrides `path` everywhere a human reads it. A launcher that opens a
@@ -174,6 +185,7 @@ pub struct App {
     last_comment: Option<String>,
     pub status: String,
     pub quit: bool,
+    pub abort: Abort,
     /// Source rows currently visible. Owned by the renderer, which is the only
     /// thing that knows the terminal size; paging keys read it.
     pub viewport: usize,
@@ -584,6 +596,7 @@ impl App {
             last_comment: None,
             status: String::new(),
             quit: false,
+            abort: Abort::No,
             viewport: 20,
             peek: false,
             peek_scroll: 0,
@@ -1232,6 +1245,21 @@ impl App {
     /// The workaround was `+` up to the document node, which quoted the entire
     /// file into the feedback. Needs no selection and no lines, so it is also
     /// the one way to say something about an empty file.
+    /// `Q`. Discarding committed annotations takes a second press: `Q` sits
+    /// one shift away from `q`, and nothing brings them back.
+    pub fn request_abort(&mut self, armed: bool) {
+        if armed || self.annotations.is_empty() {
+            self.abort = Abort::Yes;
+            self.quit = true;
+        } else {
+            self.abort = Abort::Armed;
+            self.status = format!(
+                "Q again: discard {} annotation(s), send nothing",
+                self.annotations.len()
+            );
+        }
+    }
+
     pub fn begin_general(&mut self) {
         self.mode = Mode::Input;
         self.target = Target::General;

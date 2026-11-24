@@ -75,7 +75,7 @@ pub const KEYS: [(&str, &[(&str, &str)]); 5] = [
             ("?", "this list; j/k scroll, ? / Esc / q close"),
         ],
     ),
-    ("quit", &[("q, C-c", "quit")]),
+    ("quit", &[("q, C-c / Q", "quit / abort, send nothing")]),
 ];
 
 /// Widest key cell, which is where every description starts.
