@@ -55,7 +55,7 @@ export function buildDocument(
     let seen = 0
     start = turns.length
     for (let i = turns.length - 1; i >= 0; i--) {
-      if (turns[i].role === 'assistant' && ++seen > count) break
+      if (turns[i]?.role === 'assistant' && ++seen > count) break
       start = i
     }
     if (seen === 0) return undefined
