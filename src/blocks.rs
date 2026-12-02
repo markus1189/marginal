@@ -1,22 +1,12 @@
 //! Markdown structure extraction.
 //!
-//! Two views of the same parse, for two different jobs:
+//! [`parse`] gives the flat navigation units `J`/`K` step through. [`parse_tree`]
+//! gives the containment hierarchy that expand-selection walks.
 //!
-//! * [`parse`] — a flat list of *navigation units*, ordered by position. This
-//!   is what `J`/`K` steps through and what block-wise selection joins.
-//! * [`parse_tree`] — the full containment hierarchy, block **and** inline,
-//!   which powers expand/contract selection. On top of comrak's nodes it adds
-//!   one kind comrak has no node for, the heading `section` (see `sections`).
-//!
-//! # What the flat list guarantees, and what it does not
-//!
-//! Flat and ordered, always. Gapless and non-overlapping is the *goal* and the
-//! common case, and two tests pin it —
-//! `navigation_units_never_overlap` and
-//! `navigation_units_cover_every_non_blank_line_exactly_once` — but they pin it
-//! **over their fixtures**, not universally, and it is not universally true.
-//! Known counterexamples, all reproduced with `--dump-blocks` and all left
-//! standing here on purpose (each is its own fix, with its own test):
+//! The flat list is ordered, and [`block_at`] never returns `None` for a non-empty
+//! list. Gapless and non-overlapping hold for the test fixtures, not in general.
+//! These shapes break them; each is reproduced with `--dump-blocks`, and each is
+//! its own fix with its own test:
 //!
 //! * **Link reference definitions.** comrak builds no AST node for them, so
 //!   `[a]: http://example.com` on its own line is in no unit. `# T` / `See [a].`
@@ -37,26 +27,11 @@
 //!   cut the parent back to `nested_start - 1`, and here that is the parent's
 //!   own start line, so the two **overlap**.
 //!
-//! What the callers actually rely on is weaker and does hold: the list is flat,
-//! ordered, and [`block_at`] never returns `None` for a non-empty list — a
-//! cursor in a hole resolves to the nearest unit above it. That fallback is
-//! why an uncovered line is quiet rather than fatal, and also why it is worth
-//! knowing about: a comment typed on one is filed against a *different* unit's
-//! lines and text.
+//! An uncovered line resolves to the unit above it, so a comment typed there is
+//! filed against that unit's lines and text.
 //!
-//! Positions come from comrak's sourcepos: 1-based line, 1-based **byte**
-//! column, end inclusive. Byte, not character — verified against the line
-//!
-//!     Prüfen `köde`
-//!
-//! where the backtick is character 8 but comrak reports column 9. Every
-//! consumer of `col` therefore has to respect char boundaries.
-//!
-//! They are not all *source* columns as comrak hands them over, though: inside
-//! a table the extension rewrites the text before the inline parser sees it,
-//! and the columns it then reports index the rewrite. [`PipeShift`] maps them
-//! back, once per parse, so everything downstream of [`parse_tree`] — slices,
-//! marks, the containment tree — indexes the file.
+//! Columns are 1-based **byte** offsets, end inclusive, never characters. Table
+//! rewriting shifts the inline columns; [`PipeShift`] maps them back.
 
 use comrak::nodes::{AstNode, NodeValue};
 use comrak::{parse_document, Arena, Options};
@@ -90,8 +65,7 @@ impl Span {
         line >= self.start.line && line <= self.end.line
     }
 
-    /// Byte range `[start, end)` of this span within `line`, given that line's
-    /// byte length. `None` when the span does not reach the line.
+    /// Half-open `[start, end)`, unlike `Span`'s inclusive end.
     pub fn byte_range_on(&self, line: usize, line_len: usize) -> Option<(usize, usize)> {
         if !self.touches_line(line) {
             return None;
@@ -117,9 +91,6 @@ impl Span {
     }
 }
 
-/// What a unit or tree node is. The numbers live in the variants they mean
-/// something for: a heading's level and a list item's nesting depth are not
-/// the same quantity, and every other kind has neither.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Document,
@@ -128,8 +99,7 @@ pub enum Kind {
         level: usize,
     },
     Paragraph,
-    /// `setext` is true for a heading underlined with `===` or `---` rather
-    /// than opened by a `#` run, so its first line has no marker on it.
+    /// `setext` headings have no `#` marker on their first line.
     Heading {
         level: usize,
         setext: bool,
@@ -143,7 +113,6 @@ pub enum Kind {
     TableCell,
     BlockQuote,
     Footnote,
-    /// `depth` is 0 for a top-level item and one more per enclosing sublist.
     ListItem {
         depth: usize,
     },
@@ -216,8 +185,7 @@ pub struct TreeNode {
     pub children: Vec<Self>,
 }
 
-/// The parser configuration every view of a document goes through. `app`'s tests
-/// re-parse feedback markdown with it, so they see the same options.
+/// Every parse goes through this, so `app`'s feedback re-parse sees the same options.
 pub fn options() -> Options<'static> {
     let mut o = Options::default();
     o.extension.table = true;
@@ -231,13 +199,8 @@ pub fn options() -> Options<'static> {
     o
 }
 
-/// The document split into lines the way `CommonMark` ends them, which is how comrak
-/// numbers `sourcepos`. Every vector a `sourcepos.line` indexes has to come from
-/// here. `str::lines` splits on `\n` alone, so a lone `\r` would shift every later
-/// line by one: comrak puts the paragraph of `"# H\rpara\r"` on line 2.
-///
-/// The terminator belongs to no line, so a byte column counts from the line's first
-/// byte whichever ending precedes it, and no line can contain a `\r`.
+/// Splits lines the way `CommonMark` ends them, which is how comrak numbers `sourcepos`.
+/// `str::lines` splits on `\n` alone, so a lone `\r` would shift every later line.
 pub fn source_lines(src: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = src;
@@ -253,8 +216,6 @@ pub fn source_lines(src: &str) -> Vec<&str> {
     out
 }
 
-/// Line-ending mixtures. Shared with `app`'s sweep, where a line vector out of step
-/// with comrak reaches the user.
 #[cfg(test)]
 pub const MIXED_ENDINGS: &[&str] = &[
     "# H\rpara\r",
@@ -306,52 +267,26 @@ fn norm(sp: comrak::nodes::Sourcepos, lines: &[&str]) -> Span {
     }
 }
 
-/// One run of text comrak's table extension unescaped before it parsed the
-/// inlines inside it, and the source columns of the backslashes that cost it.
 #[derive(Debug)]
 struct Unescaped {
     line: usize,
-    /// 1-based byte column of the run's first byte, in the source.
     start: usize,
-    /// 1-based byte column of its last byte, in the source.
     end: usize,
-    /// Source columns of the dropped backslashes, ascending. Never empty.
     dropped: Vec<usize>,
 }
 
-/// The map from the inline columns comrak reports back to source columns, for
-/// the runs its table extension unescapes. Empty for any document without a
-/// table, which is why it is built once per parse and consulted per node.
-///
-/// # What comrak does
-///
-/// `\|` is how GFM puts a literal pipe in a table cell. comrak's
-/// `parser::table::unescape_pipes` drops that backslash **before** the inline
-/// parser sees the text, so inline columns after it come out one byte short per
-/// escape, while the cell's own `sourcepos` stays in source coordinates. On
-///
-/// ```text
-/// | Meldung (`"ERROR" \| "TIMEOUT"`) per E-Mail |
-/// ```
-///
-/// the text run `) per E-Mail` is reported at columns 33..44, which slices to
-/// `` `) per E-Mai `` and cuts the selection a letter short.
-///
-/// The shift starts over in each cell, because comrak anchors each cell's inlines
-/// at its own start column. Only `\|` is resolved by the block parser, behind the
-/// inline parser's back, so no other escape shifts. A paragraph absorbed above a
-/// table's header row goes through the same `unescape_pipes` call and shifts too;
-/// the newline ends the run.
+/// comrak's table extension drops the backslash of each `\|` before the inline parser
+/// runs, so inline columns after one come out a byte short per escape. This maps them
+/// back to source columns. The count restarts in each cell, and a paragraph absorbed
+/// above a table's header is shifted the same way.
 #[derive(Debug)]
 struct PipeShift {
-    /// Sorted by `(line, start)`, and never overlapping: table cells are
-    /// disjoint by construction and a preface line is never a row.
+    /// Sorted by `(line, start)` and non-overlapping, for the search in `source_column`.
     runs: Vec<Unescaped>,
 }
 
 impl PipeShift {
-    /// Identity outside an unescaped run, and identity for the `column: 0`
-    /// end-of-block sentinel `norm` still has to recognise.
+    /// Column 0 passes through unchanged: `norm` uses it as the end-of-block sentinel.
     fn source_column(&self, line: usize, col: usize) -> usize {
         let upto = self
             .runs
@@ -362,8 +297,7 @@ impl PipeShift {
         else {
             return col;
         };
-        // Each dropped backslash at or before `out` is a byte the inline parser
-        // never counted; stepping past one can uncover the next.
+        // Iterate rather than add a count: each dropped backslash can uncover the next one.
         let mut out = col;
         for &d in &run.dropped {
             if d > out {
@@ -375,10 +309,7 @@ impl PipeShift {
     }
 }
 
-/// The backslashes `unescape_pipes` drops from `line`, as 1-based source byte
-/// columns: a transcription of its loop, so `\\|` drops nothing. Scanning the whole
-/// line is sound because a backslashed `|` is never a cell delimiter, so the flag
-/// is always clear where one run ends.
+/// Mirrors the loop in `unescape_pipes`: `\\|` is an escaped backslash, so the pipe after it is kept.
 fn dropped_backslashes(line: &str) -> Vec<usize> {
     let mut out = Vec::new();
     let mut after_backslash = false;
@@ -396,9 +327,7 @@ fn dropped_backslashes(line: &str) -> Vec<usize> {
     out
 }
 
-/// True for the paragraph comrak split off a table's container (the `preface` of
-/// `try_inserting_table_header_paragraph`). A table cannot otherwise interrupt a
-/// paragraph, so a table starting on the next line is that split.
+/// A table cannot interrupt a paragraph, so a table starting on the next line means comrak split one off.
 fn is_table_preface<'a>(para: &'a AstNode<'a>) -> bool {
     let end = para.data.borrow().sourcepos.end.line;
     para.next_sibling().is_some_and(|next| {
@@ -407,8 +336,6 @@ fn is_table_preface<'a>(para: &'a AstNode<'a>) -> bool {
     })
 }
 
-/// Source ranges of every run comrak unescaped, as `(line, start, end)` in
-/// 1-based byte columns.
 fn unescaped_runs<'a>(
     node: &'a AstNode<'a>,
     lines: &[&str],
@@ -507,13 +434,8 @@ const fn is_list(v: &NodeValue) -> bool {
     matches!(v, NodeValue::List(_) | NodeValue::DescriptionList)
 }
 
-/// How deep any walk descends. A node this far down is a leaf: its own span
-/// stays, its children are not visited.
-///
-/// Every walk recurses (comrak's AST, `TreeNode`, and the derived `Drop`, `Clone`
-/// and `PartialEq`): a line of 50,000 `>` overflowed the 8 MiB main stack. Capping
-/// where the tree is built bounds every consumer; the cost is a coarser unit, not a
-/// lost line.
+/// Walks recurse, so a deeply nested document overflows the stack without a cap.
+/// A node at the cap keeps its span and is a leaf.
 pub const MAX_DEPTH: usize = 1000;
 
 fn walk_flat<'a>(
@@ -528,8 +450,7 @@ fn walk_flat<'a>(
     }
 }
 
-/// One child of a container, as navigation units. Split out of `walk_flat` so a
-/// list item's trailing blocks go through the same rules, not a thinner copy.
+/// Also reached from a list item's trailing blocks, which must follow the same rules.
 fn walk_child<'a>(
     child: &'a AstNode<'a>,
     lines: &[&str],
@@ -547,8 +468,7 @@ fn walk_child<'a>(
         return;
     }
 
-    // Containers that are navigated *through*, not annotated as a unit. The
-    // container itself stays reachable via expand-selection.
+    // Lists and quotes are navigated through, not units; expand-selection reaches them.
     if is_list(&value)
         || matches!(
             value,
@@ -559,9 +479,7 @@ fn walk_child<'a>(
         return;
     }
 
-    // A table navigates by row. comrak emits no node for the delimiter row, so each
-    // row stretches to just before the next: the block list stays gapless and
-    // `|---|---|` lands in the header row.
+    // Rows stretch down to the next row's start, since comrak emits no node for the delimiter row.
     if matches!(value, NodeValue::Table(_)) {
         let rows: Vec<_> = child.children().collect();
         for (j, row) in rows.iter().enumerate() {
@@ -573,8 +491,7 @@ fn walk_child<'a>(
                     rs.end = Pos::new(l, line_len(lines, l).max(1));
                 }
             } else if span.end.line > rs.end.line {
-                // No next row to stretch towards: the last row takes the delimiter
-                // row under a header-only table, which comrak gives no node.
+                // The last row also takes the delimiter row under a header-only table.
                 rs.end = Pos::new(span.end.line, line_len(lines, span.end.line).max(1));
             }
             push(out, Kind::TableRow, rs);
@@ -587,12 +504,11 @@ fn walk_child<'a>(
     };
 
     if matches!(kind, Kind::ListItem { .. }) {
-        // The item's span runs through its sublist, so trim it to keep them from
-        // overlapping. Blocks after the sublist must be walked here, or `block_at`
-        // files their lines under the sublist's last leaf.
+        // Trim the item to end before its sublist, or they overlap. Blocks after the sublist
+        // must still be walked, or `block_at` files their lines under the sublist's last leaf.
         //
-        // A table is cut the same way, unless it opens on the item's own line
-        // (`- | a |`): there is nothing to trim to, so the item keeps it whole.
+        // A table is cut the same way, unless it opens on the item's own line (`- | a |`):
+        // there is nothing to trim to.
         let first = span.start.line;
         let nested = child
             .children()
@@ -630,7 +546,6 @@ fn push(out: &mut Vec<Block>, kind: Kind, span: Span) {
     });
 }
 
-/// The flat list of navigation units, ordered by position, ids renumbered.
 pub fn parse(src: &str) -> Vec<Block> {
     let lines = source_lines(src);
     let arena = Arena::new();
@@ -663,8 +578,7 @@ pub fn block_at(blocks: &[Block], line: usize) -> Option<usize> {
         .or(Some(0))
 }
 
-/// Counts `depth` exactly as `walk_child` does, so tree and flat list items
-/// carry equal `Kind`s.
+/// Depth must count exactly as `walk_child` does, or tree and flat `ListItem` kinds diverge.
 fn walk_tree<'a>(
     node: &'a AstNode<'a>,
     lines: &[&str],
@@ -685,8 +599,7 @@ fn walk_tree<'a>(
         let value = child.data.borrow().value.clone();
         let kind = kind_of(&value, depth);
         let mut sp = child.data.borrow().sourcepos;
-        // Only the inline columns are measured against unescaped text; the
-        // block spans a run is anchored to would be broken by the same move.
+        // Only inline spans are rewritten; block spans are not in the rewritten text.
         if kind.is_some_and(is_inline) {
             sp.start.column = shift.source_column(sp.start.line, sp.start.column);
             sp.end.column = shift.source_column(sp.end.line, sp.end.column);
@@ -720,9 +633,7 @@ pub fn parse_tree(src: &str) -> TreeNode {
     let root = parse_document(&arena, src, &options());
     let shift = pipe_shift(root, &lines);
     let mut top = walk_tree(root, &lines, &shift, 0, 0);
-    // comrak moves footnote definitions to the end of the document, so its
-    // child order is not source order. Sections group by position, so they
-    // need source order; nothing else reads the order of siblings.
+    // comrak moves footnote definitions to the end, so sort into source order for `sections`.
     top.sort_by_key(|n| (n.span.start, n.span.end));
     TreeNode {
         kind: Kind::Document,
@@ -734,14 +645,11 @@ pub fn parse_tree(src: &str) -> TreeNode {
     }
 }
 
-/// Tier 2: the top-level blocks grouped under their headings. A section runs from
-/// its heading through every sibling up to the next heading of the same level or
-/// shallower, so `## B` inside `# A` nests. It ends on its last child, since the
-/// blank lines before the next heading belong to no one, and it starts at column 1
-/// so an indented heading does not make `App::slice` trim indentation off the quote.
+/// Tier 2: top-level blocks grouped under their headings. A section ends on its last
+/// child, not at the next heading, since blank lines belong to no one. It starts at
+/// column 1, so an indented heading does not make `App::slice` trim the quote.
 ///
-/// Only direct document children open one: a section cannot end inside a container
-/// it did not start in. Pure grouping, so the flat units are unaffected.
+/// Only direct children open a section: one cannot end inside a container it did not start in.
 fn sections(children: Vec<TreeNode>) -> Vec<TreeNode> {
     fn close(open: &mut Vec<TreeNode>, out: &mut Vec<TreeNode>) {
         let Some(mut s) = open.pop() else { return };
@@ -785,8 +693,7 @@ fn sections(children: Vec<TreeNode>) -> Vec<TreeNode> {
 }
 
 /// Every node containing `pos`, innermost first, ending at the document.
-/// Consecutive identical spans collapse to the outermost label: expanding from a
-/// paragraph to its only text run would otherwise look like nothing happened.
+/// Identical spans collapse to the outermost label, so expansion never looks like a no-op.
 pub fn containment_stack(root: &TreeNode, pos: Pos) -> Vec<(&'static str, Span)> {
     fn go(n: &TreeNode, pos: Pos, out: &mut Vec<(&'static str, Span)>) {
         if !n.span.contains(pos) {
@@ -824,10 +731,6 @@ const fn is_inline(kind: Kind) -> bool {
     )
 }
 
-/// Start of the next inline node strictly after `from`, in document order.
-///
-/// Reaches past the pane's right edge without a viewport offset: a long line has
-/// only a handful of inline starts.
 pub fn next_inline(root: &TreeNode, from: Pos) -> Option<Pos> {
     fold_inline(root, |p| p > from, Pos::min)
 }
@@ -859,8 +762,7 @@ fn fold_inline(
     best
 }
 
-/// Kinds whose interior is not prose: a `?` in one is punctuation in another
-/// language (glob, regex, query string), and stopping on it costs the reader's trust.
+/// Kinds whose interior is not prose: a `?` in one is punctuation, not a question.
 const fn is_verbatim(kind: Kind) -> bool {
     matches!(
         kind,
@@ -868,10 +770,8 @@ const fn is_verbatim(kind: Kind) -> bool {
     )
 }
 
-/// Kinds that hold inline content — the only place prose, and so a question,
-/// can be. Every other byte of the file is markup or something the parser
-/// consumed without building a node: a link reference definition, or a
-/// footnote definition nothing cites.
+/// Kinds that hold prose. A link reference definition or an uncited footnote definition
+/// has no node, so its bytes are never a question.
 const fn is_prose(kind: Kind) -> bool {
     matches!(
         kind,
@@ -892,18 +792,11 @@ fn question_spans(n: &TreeNode, prose: &mut Vec<Span>, verbatim: &mut Vec<Span>)
     }
 }
 
-/// Characters allowed between a `?` and the end of the sentence. `Is it?)` and
-/// `*Really?*` are questions; the run has to end at whitespace all the same.
+/// Closing punctuation may sit between a `?` and the space: `Is it?)` and `*Really?*` are questions.
 const CLOSERS: [char; 12] = [')', ']', '}', '"', '\'', '»', '”', '’', '*', '_', '~', '`'];
 
-/// Every `?` that ends a sentence, in document order.
-///
-/// The rule is `?` followed by whitespace or end-of-line, optionally through closing
-/// punctuation. Deliberately not `?\b`, which would select `example.com?q=1`.
-/// Verbatim spans are skipped, and so is every byte outside prose (see `is_prose`).
-///
-/// Takes the parsed tree, as `highlight::marks` does, so there is one comrak pass.
-/// Lines come from [`source_lines`]: a bare `\r` would shift line and column.
+/// Every `?` that ends a sentence, in document order: followed by whitespace or end of line,
+/// after optional closing punctuation. Not `?\b`, which would select `example.com?q=1`.
 pub fn questions(root: &TreeNode, src: &str) -> Vec<Pos> {
     let (mut prose, mut skip) = (Vec::new(), Vec::new());
     question_spans(root, &mut prose, &mut skip);
@@ -927,10 +820,9 @@ pub fn questions(root: &TreeNode, src: &str) -> Vec<Pos> {
     out
 }
 
-/// Whether the list marker at `from` within `line` is an ordinal (`1.` or `1)`)
-/// rather than a bullet. Asked only where comrak already started an item, so a
-/// lexical peek suffices. `CommonMark` starts a new list when the marker type
-/// changes, so one probe answers for the whole list.
+/// Whether the list marker at `from` is an ordinal (`1.` or `1)`) rather than a bullet.
+/// Lexical, since comrak already found the item; one probe per list suffices, as `CommonMark`
+/// starts a new list when the marker type changes.
 fn ordinal_marker(line: &str, from: usize) -> bool {
     let Some(rest) = line.get(from..) else {
         return false;
@@ -942,23 +834,17 @@ fn ordinal_marker(line: &str, from: usize) -> bool {
         && b.get(digits + 1).is_none_or(|c| matches!(c, b' ' | b'\t'))
 }
 
-/// The first line of every item of every top-level ordered list, in document order.
+/// The first line of each item of each top-level ordered list, in document order.
 ///
-/// Three filters, because a plain ordinal-line scan made rings too long to walk:
+/// - **Ordered only.** Bullets are asides, not steps.
+/// - **Top level only.** Sub-steps are reachable by `J`; they are not the decisions offered.
+/// - **Two items or more.** A lone `1.` is a sentence that happens to start with a digit.
 ///
-/// - **ordered only.** Bullets are how every document on disk writes every aside.
-/// - **top level only.** Sub-steps are reachable by `J`; they are not the decisions
-///   the enumeration offers.
-/// - **two items or more.** A lone `1.` is a sentence that happens to start with a digit.
+/// Taken from the tree, not a line scan: a list interrupts a paragraph only at `1`, so
+/// `2019. It was a year.` mid-paragraph is text, and a fenced `1. x` is code.
 ///
-/// Taken from the tree, not a line scan, which gets two shapes wrong (checked
-/// against comrak): `Released in\n2019. It was a year.\n3. Then this.` is one
-/// paragraph, since a list only interrupts a paragraph when it starts at 1; and a
-/// fenced `1. not a step` is code, which needs no verbatim-span machinery.
-///
-/// Emitted at the marker column, where the item's unit starts, so `Enter` on a step
-/// annotates that step. A backend without `list` nodes yields nothing, which is how
-/// the plain backend opts out.
+/// Emitted at the marker column, where the item's unit starts. A backend without `list`
+/// nodes yields nothing, which is how the plain backend opts out.
 pub fn steps(root: &TreeNode, src: &str) -> Vec<Pos> {
     fn go(n: &TreeNode, lines: &[&str], nested: bool, out: &mut Vec<Pos>) {
         for c in &n.children {
@@ -1220,8 +1106,7 @@ still para.
         }
     }
 
-    /// A 2 MiB thread, a quarter of main's, so overflow fails here whatever
-    /// `RUST_MIN_STACK` says.
+    /// Own 2 MiB thread, so overflow fails here whatever `RUST_MIN_STACK` says.
     #[test]
     fn a_pathologically_deep_document_does_not_overflow_the_stack() {
         fn depth(n: &TreeNode) -> usize {
@@ -1245,8 +1130,6 @@ still para.
                     let _ = containment_stack(&tree, Pos::new(1, 1));
                     let _ = next_inline(&tree, Pos::new(1, 1));
                     let _ = tree.clone() == tree;
-                    // Every line is still in some unit: the capped container
-                    // is a leaf, not a hole.
                     for (i, l) in source_lines(&src).iter().enumerate() {
                         if !l.trim().is_empty() {
                             assert!(bs.iter().any(|b| b.contains_line(i + 1)), "L{}", i + 1);
@@ -1259,8 +1142,6 @@ still para.
             .unwrap();
     }
 
-    /// comrak reports the block at `1:1` through the closing delimiter, whatever
-    /// the line ending or BOM.
     #[test]
     fn yaml_front_matter_is_one_unit_and_not_markdown() {
         for src in [
@@ -1275,8 +1156,7 @@ still para.
             );
             assert!(questions(&parse_tree(src), src).is_empty(), "{src:?}");
         }
-        // Only a closed block on line 1 is front matter. Two bare rules are
-        // still two rules, and a `---` pair lower down is markdown as before.
+        // Only a closed block on line 1 is front matter; a `---` pair lower down is still markdown.
         assert_eq!(flat("---\n---\n"), vec![("hr", 1, 1), ("hr", 2, 2)]);
         assert_eq!(
             flat("para\n\n---\ntitle: x\n---\n"),
@@ -1356,7 +1236,6 @@ still para.
             ("a\nb\n", &["a", "b"]),
             ("a\r\nb\r\n", &["a", "b"]),
             ("a\rb\r", &["a", "b"]),
-            // A trailing lone `\r` ends the line it is on; it is not content.
             ("para\r", &["para"]),
             // `\r\r\n` is two endings — a bare `\r`, then a `\r\n` — so the
             // line between them is empty. Pairing greedily would lose it.
@@ -1375,8 +1254,6 @@ still para.
             flat("# H\rpara\r"),
             vec![("heading", 1, 1), ("paragraph", 2, 2)]
         );
-        // …and all three endings in one document, which is what a file edited
-        // on two machines actually looks like.
         assert_eq!(
             flat("# H\r\n\r\npara\rtail\n"),
             vec![("heading", 1, 1), ("paragraph", 3, 4)]
@@ -1390,8 +1267,7 @@ still para.
         }
     }
 
-    // Two paragraphs, so the document strictly contains the first one. With a
-    // single paragraph the two spans are identical and collapse into one entry.
+    // Two paragraphs: with one, the document's span equals the paragraph's and they collapse.
     const INLINE: &str =
         "Use `parse_document` and the [comrak docs](https://docs.rs) now.\n\nSecond paragraph.\n";
 
@@ -1409,7 +1285,6 @@ still para.
         let stack = containment_stack(&t, Pos::new(1, 32));
         let (_, label) = stack[0];
         let (_, link) = stack[1];
-        // the label excludes the brackets; the link includes them and the url
         assert!(link.start < label.start && link.end > label.end);
         assert_eq!(link.start.col, 30);
     }
@@ -1485,18 +1360,15 @@ still para.
     /// Expected values are read off comrak 0.54, not assumed.
     #[test]
     fn an_escaped_pipe_does_not_shift_what_an_inline_span_quotes() {
-        // One escape: the run holding it, and everything after it in the cell.
         assert_eq!(
             slices("| a \\| b | c *em* d |\n|---|---|\n"),
             ["a \\| b", "c ", "*em*", "em", " d"]
         );
-        // Two: the shift accumulates, one byte per escape.
         assert_eq!(
             slices("| a \\| b \\| c *em* tail | z |\n|---|---|\n"),
             ["a \\| b \\| c ", "*em*", "em", " tail", "z"]
         );
-        // A code span is unescaped with everything else — the rewrite happens
-        // before anything knows a code span is there.
+        // Code spans are unescaped too: the rewrite runs before anything knows a code span is there.
         assert_eq!(
             slices("| `x \\| y` then *em* z |\n|---|\n"),
             ["`x \\| y`", " then ", "*em*", "em", " z"]
@@ -1517,7 +1389,6 @@ still para.
         );
     }
 
-    /// Counting a whole row's escapes, not one cell's, would push later cells right.
     #[test]
     fn the_shift_stops_at_the_edge_of_the_cell_that_causes_it() {
         assert_eq!(
@@ -1535,7 +1406,6 @@ still para.
         );
     }
 
-    /// The correction must fire for `\|` and for nothing else.
     #[test]
     fn only_the_pipe_escape_shifts_a_column() {
         assert_eq!(
@@ -1635,8 +1505,6 @@ still para.
             "Prüfen `köde` ü",
             "a <b>x</b> c",
         ];
-        // Both escapes that move a column and every neighbouring shape that
-        // must not: an escaped backslash, escapes the inline parser owns.
         const ESCAPES: [&str; 6] = ["", " \\| ", " \\* ", " \\\\| ", " \\\\ ", " \\[ "];
 
         let mut checked = 0;
@@ -1871,7 +1739,6 @@ e para
         let a = next_inline(&t, Pos::new(1, 1)).unwrap();
         let b = next_inline(&t, a).unwrap();
         assert_eq!(prev_inline(&t, b), Some(a));
-        // nothing before the first node, nothing after the last
         assert_eq!(prev_inline(&t, Pos::new(1, 1)), None);
         let mut last = Pos::new(1, 1);
         while let Some(n) = next_inline(&t, last) {
@@ -1949,7 +1816,6 @@ Really??
         assert_eq!(qlines("x[^fn]\n\n[^fn]: really? yes\n"), vec![3]);
         assert_eq!(qlines("# Why? Because\n"), vec![1]);
         assert_eq!(qlines("| a |\n|---|\n| why? not |\n"), vec![3]);
-        // And the plain backend's paragraphs, which are the only nodes it has.
         let src = "Is this plain? yes\n";
         assert_eq!(
             questions(&crate::plain::parse_tree(src), src),
@@ -1972,8 +1838,6 @@ Really??
         assert_eq!(qlines("*Really?* he said.\n"), vec![1]);
     }
 
-    /// Only the last mark of a run terminates the sentence, so `??` is one
-    /// stop, not two on the same word.
     #[test]
     fn a_run_of_question_marks_yields_one_stop() {
         let q = questions(&parse_tree("Really??\n"), "Really??\n");
@@ -1998,8 +1862,6 @@ Really??
         );
     }
 
-    /// A position measured against a different line split fails this without anyone
-    /// predicting which line it lands on.
     #[test]
     fn every_reported_position_names_a_question_mark_in_the_line_it_names() {
         let corpus: Vec<String> = MIXED_ENDINGS
