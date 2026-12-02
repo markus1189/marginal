@@ -1,48 +1,23 @@
-//! The fallback backend: a document no format-specific parser owns.
+//! The fallback backend. A paragraph is a maximal run of non-blank lines, and
+//! nothing else is inferred. The units must still partition the non-blank lines,
+//! as `blocks`' coverage properties require, for every input.
 //!
-//! One rule: a *paragraph* is a maximal run of consecutive non-blank lines, the
-//! only structure every plain-text format agrees on. Navigation, selection,
-//! commenting and the result JSON work from that alone. There is no syntax to
-//! highlight and no hierarchy deeper than the three levels below.
-//!
-//! Unlike the markdown backend, `blocks`'s two coverage properties hold here for
-//! every input, not just the fixtures: the units partition the line vector. None
-//! of the counterexamples in `blocks`'s module doc apply, because there are no
-//! constructs whose span could come out wrong.
-//!
-//! `document` > `paragraph` > `text`, one `text` node per line. `+`/`-` widen and
-//! narrow along that, and `w`/`b` step between line starts. Word motion is not
-//! modelled: no parser reported words, and inventing them would be a second,
-//! lexical answer where markdown has an AST.
-//!
-//! # Known limitations, all inherent to knowing nothing
-//!
-//! * A heading with no blank line under it joins the paragraph below it. In
-//!   LaTeX, `\section{Intro}` on the line above its first sentence is one unit
-//!   with that sentence, and nothing in the bytes says it should not be.
-//! * `blocks::questions` skips verbatim spans, and there are none here, so a `?`
-//!   inside `\verb|x?|` or a `.. code-block::` is a stop that a format-specific
-//!   backend would have suppressed.
+//! Do not add word motion: no parser reports words, and a lexical model would be
+//! a second answer where markdown has an AST.
 
 use crate::blocks::{source_lines, Block, Kind, Pos, Span, TreeNode};
 use crate::highlight::LineMarks;
 
-/// The last column of `line`: 1-based, inclusive, a **byte** offset, never 0.
-/// An empty line still has column 1 to end on. Same rule as `blocks::norm`, so
-/// `App::slice` and the result JSON read plain and markdown spans alike.
+/// Inclusive, 1-based **byte** offset, never 0: an empty line ends at column 1.
+/// Must match `blocks::norm`, since `App::slice` reads plain and markdown spans alike.
 fn end_col(lines: &[&str], line: usize) -> usize {
     lines
         .get(line.saturating_sub(1))
         .map_or(1, |l| l.len().max(1))
 }
 
-/// Maximal runs of consecutive non-blank lines, as 1-based inclusive
-/// `(first, last)` pairs.
-///
-/// "Blank" is whitespace-only, the test `blocks`'s coverage property uses. A
-/// narrower test here would leave some line in no unit, and the cursor would
-/// fall back through `blocks::block_at` to a unit the reviewer was not looking
-/// at.
+/// Maximal runs of non-blank lines, as 1-based inclusive `(first, last)` pairs.
+/// Blank is whitespace-only, as `blocks`' coverage check defines it.
 fn runs(lines: &[&str]) -> Vec<(usize, usize)> {
     let mut out: Vec<(usize, usize)> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
@@ -104,8 +79,7 @@ pub fn parse_tree(src: &str) -> TreeNode {
     }
 }
 
-/// Nothing to tag, but one entry per source line regardless: that is
-/// `highlight::marks`'s contract, and `ui` indexes it by line number.
+/// Still one entry per line: `ui` indexes marks by line number.
 pub fn marks(src: &str) -> Vec<LineMarks> {
     vec![LineMarks::new(); source_lines(src).len()]
 }
@@ -115,7 +89,6 @@ mod tests {
     use super::*;
     use crate::blocks::{block_at, containment_stack, next_inline, prev_inline, MIXED_ENDINGS};
 
-    /// A LaTeX fragment. Nothing in it is parsed as LaTeX, which is the point.
     const TEX: &str = "\
 \\section{Introduction}
 
@@ -147,9 +120,6 @@ across two source lines.
         );
     }
 
-    /// Structural here, so the corpus is not the whole claim. It still matters
-    /// for the mixed line endings that put `source_lines` and `str::lines` out
-    /// of step.
     #[test]
     fn every_non_blank_line_is_in_exactly_one_unit() {
         for src in [
@@ -188,9 +158,6 @@ across two source lines.
         }
     }
 
-    /// A span ends at the line's **byte** length, so a multi-byte line ends past
-    /// its character count, and `App::slice` cuts on that number. Getting it
-    /// wrong panics on the first umlaut instead of answering wrongly.
     #[test]
     fn a_span_ends_on_the_last_byte_of_its_line_not_the_last_character() {
         let src = "prüfen\n";
@@ -221,8 +188,6 @@ across two source lines.
         assert_eq!(kinds, vec!["text", "paragraph", "document"]);
     }
 
-    /// Identical spans collapse to the outermost label, so expansion always
-    /// visibly moves.
     #[test]
     fn identical_spans_collapse_so_expansion_always_visibly_moves() {
         let t = parse_tree("just one line\n");
@@ -241,8 +206,6 @@ across two source lines.
         assert_eq!(stack[0].0, "document");
     }
 
-    /// `text` is inline, so `w`/`b` have nodes to walk. `next_inline` and
-    /// `prev_inline` must agree on line starts, or one of them strands the cursor.
     #[test]
     fn inline_motions_step_between_line_starts_and_terminate() {
         let t = parse_tree(TEX);
