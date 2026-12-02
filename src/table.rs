@@ -14,23 +14,12 @@
 //!   fit the pane is left ragged, because a grid sheared by a line wrap is
 //!   worse to read than a ragged one. So an aligned row never wraps and a
 //!   wrapped row is never padded — the two never have to compose.
-//! * Every other tool that aligns markdown tables — prettier, mdformat,
-//!   vim-table-mode — does it by editing the file. marginal cannot: the file is
-//!   the thing under review.
+//! * Other aligners (prettier, mdformat, vim-table-mode) edit the file. marginal
+//!   cannot: the file is the thing under review.
 //!
-//! Every width in this module is `wrap::cells_drawn`, and by the rule in
-//! `wrap`'s module doc it can be nothing else. A column's width is decided by
-//! the widest cell in it and then every other cell is padded out to reach it —
-//! so for all but one row of the column the width on the other side of the
-//! comparison came from somewhere else, and what has to line up is the column
-//! the *terminal* draws. `cells_claimed` calls a halfwidth dakuten zero-width,
-//! so a cell containing one was costed a column short per pair and then padded
-//! out as if it were that narrow. The padding is real and the content is wider
-//! than it was charged for, so the cell overran by exactly the undercount and
-//! its closing `|` landed that many columns right of every other row's — in the
-//! mode whose entire purpose is that they agree. The table's total width is the
-//! same measure for the same reason: `Tables::pads` compares it against the body
-//! pane.
+//! Widths are `wrap::cells_drawn`, not `cells_claimed`: the latter costs U+FF9E
+//! (halfwidth dakuten) at zero where the terminal draws one, so such a cell was
+//! padded short.
 
 use crate::blocks::{Kind, TreeNode};
 use crate::wrap::{cells_drawn, Piece, Row};
@@ -38,17 +27,15 @@ use crate::wrap::{cells_drawn, Piece, Row};
 /// Cells the screen shows that no byte of the file accounts for: `n` of `fill`,
 /// spliced in at byte `at` of the source line.
 ///
-/// `anchor` is the byte it takes its style from, and it is **the nearest byte
-/// of the cell the gap was opened in** — the cell's first byte for the opening
-/// gap, its last for the closing one. Not a detail the renderer can work out:
-/// a pad sits *at* a byte boundary rather than on a byte, so nothing local
-/// distinguishes "a selection starts here, the gap is inside it" from "a
-/// selection ends here, the gap is outside it". Only the code that opened the
-/// gap knows which cell it belongs to.
+/// `anchor` is the nearest byte of the cell the gap was opened in: its first
+/// byte for the opening gap, its last for the closing one. A pad sits *between*
+/// bytes, so nothing local can tell "a selection starts here, the gap is inside
+/// it" from "a selection ends here, the gap is outside it"; only the code that
+/// opened the gap knows its cell.
 ///
-/// Both anchors landing inside the cell and outside its content is what makes
-/// a selected *cell* highlight whole while a selection *within* a cell — a
-/// word, a code span — does not swell to the width of the column.
+/// Both anchors inside the cell, outside its content, is what lets a selected
+/// cell highlight whole while a selection within a cell (a word, a code span)
+/// does not swell to the column's width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pad {
     at: usize,
@@ -79,14 +66,11 @@ struct Cell {
 
 /// The column grid one table settles on.
 ///
-/// A cell is a gap, its content, and a gap. Only insertion is available, so
-/// both gaps can grow and neither can shrink: `width` is what the cell must
-/// reach, and `lead`/`trail` are the gap the column agrees on for whichever
-/// side its alignment pins the content to.
+/// Only insertion is available, so gaps can grow and never shrink: `width` is
+/// what each cell must reach, and `lead`/`trail` the gap the column agrees on.
 ///
-/// `width` is not simply the widest content. It has to be reachable *for every
-/// row* given that row's own spacing, or a cell would need negative padding —
-/// so each alignment derives it from the constraint it actually imposes:
+/// `width` is not the widest content. It has to be reachable *for every row*
+/// given that row's own spacing, or a cell would need negative padding:
 ///
 /// * left: every content starts at `lead`, so `lead + max(content + trail)`
 /// * right: every content ends `trail` from the pipe, so the mirror of that
@@ -104,8 +88,7 @@ struct Grid {
 
 #[derive(Clone)]
 struct Padding {
-    /// Cells the whole table occupies once padded. Below this the table is left
-    /// alone — see the module header.
+    /// Cells the whole table occupies once padded.
     width: usize,
     pads: Vec<Pad>,
 }
@@ -122,16 +105,13 @@ pub struct Tables {
 }
 
 impl Tables {
-    /// `tree` is the backend's containment tree. A backend with no `table`
-    /// nodes in it — the plain one — gets no alignment, which is right: it has
-    /// no idea what a table is.
+    /// A backend with no `table` nodes (the plain one) gets no alignment.
     pub fn new(lines: &[String], tree: &TreeNode) -> Self {
         let mut out = vec![None; lines.len()];
         for Extent { from, to, rows } in extents(tree) {
-            // Tabs and control characters are substituted before anything
-            // measures a column, the same substitution `App::display_line`
-            // makes and for the same reason: the padding has to be computed
-            // from the text the screen actually draws.
+            // Measure what the screen draws: the tab and control-character
+            // substitution `App::display_line` makes, applied before any column
+            // is measured.
             let texts: Vec<String> = (from..=to)
                 .filter_map(|l| lines.get(l - 1))
                 .map(|t| crate::wrap::visible(t))
@@ -153,19 +133,17 @@ impl Tables {
         Self { lines: out }
     }
 
-    /// The padding that aligns `line` in a body `width` cells wide, or `None`
-    /// when the line is not in a table, the table is already aligned, or
-    /// aligning it would push the table past the right edge.
+    /// `None` unless `line` is a table row needing padding and the aligned table
+    /// fits in `width`.
     pub fn pads(&self, line: usize, width: usize) -> Option<&[Pad]> {
         let p = self.lines.get(line.checked_sub(1)?)?.as_ref()?;
         (width > 0 && p.width <= width).then_some(p.pads.as_slice())
     }
 }
 
-/// The one row a padded line renders to: source bytes with the alignment
-/// padding spliced in. The `Src` pieces still concatenate to the whole line, in
-/// order, dropping nothing — which is the property `draw_source` rebases marks
-/// against and `pretty_rows_concatenate_to_the_source_line` asserts.
+/// The `Src` pieces still concatenate to the whole line, in order: `draw_source`
+/// rebases marks against that, and `pretty_rows_concatenate_to_the_source_line`
+/// asserts it.
 pub fn row(len: usize, pads: &[Pad]) -> Row {
     let mut out = Vec::with_capacity(pads.len() * 2 + 1);
     let mut at = 0;
@@ -186,27 +164,20 @@ pub fn row(len: usize, pads: &[Pad]) -> Row {
     out
 }
 
-/// One table: its first and last line, and where each row comrak built a node
-/// for starts, as `(line, 1-based byte column)`.
+/// Row starts are `(line, 1-based byte column)`, from comrak's sourcepos.
 struct Extent {
     from: usize,
     to: usize,
     rows: Vec<(usize, usize)>,
 }
 
-/// The tables in the document, one per `table` node of the tree — never by
-/// looking for `|---|`, since a delimiter row inside a fenced code block is
-/// text and comrak is the only thing that knows the difference.
+/// The tables in the document, one per `table` node of the tree. Never found by
+/// looking for `|---|`: a delimiter row inside a fence is text, and only comrak
+/// knows that.
 ///
-/// Taken from the tree's table nodes and not by joining line-contiguous
-/// `table-row` units, which is what this used to do and which got two shapes
-/// wrong. Two tables with nothing between them — adjacent footnote
-/// definitions, each opening on its own `[^n]:` line — ran together into one
-/// grid, the second table padded to the first's delimiter row. And a table
-/// inside a list item is not row units at all, so it was never aligned. A
-/// contiguity rule needed a container-depth check on top to keep a quoted
-/// table apart from the one above it; the tree has no such ambiguity, because
-/// comrak already decided where each table ends.
+/// Not derived from line-contiguous `table-row` units: tables with nothing
+/// between them (adjacent footnote definitions) would merge into one grid, and
+/// a table inside a list item has no row units at all.
 fn extents(tree: &TreeNode) -> Vec<Extent> {
     fn go(n: &TreeNode, out: &mut Vec<Extent>) {
         for c in &n.children {
@@ -234,18 +205,9 @@ fn extents(tree: &TreeNode) -> Vec<Extent> {
     out
 }
 
-/// Byte offset at which line `line`'s table row begins — everything before it
-/// is the container the table sits in, not a cell.
-///
-/// A row comrak built a node for says so itself: its node starts at the row's
-/// first byte, past `> `, a list item's indent or a footnote's `[^1]: `. The
-/// delimiter row has no node, and only container chrome can precede it — a
-/// quote marker or whitespace, since it can never share a line with a list
-/// marker or a footnote label, both of which open on the header's line.
-///
-/// Reading the row from byte 0 instead counted `> ` as a first cell, so a
-/// quoted delimiter row had a non-rule first cell, `is_delimiter` said no, and
-/// the table was never aligned.
+/// Byte offset where the row begins, past container chrome. The delimiter row
+/// has no node, so it skips quote markers and spaces: a list marker or footnote
+/// label opens on the header's line, never on the delimiter's.
 fn content_start(text: &str, line: usize, rows: &[(usize, usize)]) -> usize {
     rows.iter().find(|(l, _)| *l == line).map_or_else(
         || text.len() - text.trim_start_matches(['>', ' ']).len(),
@@ -254,7 +216,7 @@ fn content_start(text: &str, line: usize, rows: &[(usize, usize)]) -> usize {
 }
 
 /// Byte offsets of the `|` that separate cells. A backslash escapes the next
-/// character, which is the only way GFM lets a pipe be content.
+/// byte, GFM's only way to put a pipe in a cell.
 ///
 /// Scanning bytes is safe here: `\` and `|` are ASCII, and no byte of a
 /// multi-byte UTF-8 sequence is ever below `0x80`.
@@ -281,8 +243,7 @@ fn cell(line: &str, a: usize, b: usize, closed: bool) -> Cell {
     // them, so they are not part of any column.
     let trail = |n: usize| if closed { n } else { 0 };
     if end.is_empty() {
-        // All spaces: no content to sit between two gaps, so it is all one gap.
-        // Which one is arbitrary — the cell reaches the same width either way.
+        // All spaces: one gap. Which of the two it counts as does not change the width.
         return Cell {
             lead: 0,
             cs: a,
@@ -308,8 +269,6 @@ fn row_cells(line: &str, from: usize) -> Vec<Cell> {
         return Vec::new();
     };
     let mut out = Vec::with_capacity(bars.len() + 1);
-    // Text before the first bar is a column only when the row opens without
-    // one. `  | a |` has indentation, not a first cell.
     if !line[from..first].trim().is_empty() {
         out.push(cell(line, from, first, true));
     }
@@ -322,7 +281,6 @@ fn row_cells(line: &str, from: usize) -> Vec<Cell> {
     out
 }
 
-/// `---`, `:---`, `---:` or `:---:`, and nothing else.
 fn delim_align(text: &str) -> Option<Align> {
     let s = text.trim();
     let left = s.starts_with(':');
@@ -343,12 +301,8 @@ fn is_delimiter(text: &str, row: &[Cell]) -> bool {
     !row.is_empty() && row.iter().all(|c| delim_align(&text[c.cs..c.ce]).is_some())
 }
 
-/// Padding for one line, given the grid its table settled on.
-///
-/// `Grid::width` is built so every subtraction below stays non-negative for
-/// every row of the table. `saturating_sub` anyway: if a future edit gets the
-/// two out of step, a column renders wrong rather than panicking in the middle
-/// of someone's review.
+/// `Grid::width` keeps every subtraction non-negative; the `saturating_sub`s are
+/// a backstop, so drift renders a column wrong instead of panicking mid-review.
 fn pads_for(text: &str, cells_of: &[Cell], delim: bool, g: &Grid) -> Vec<Pad> {
     let mut out = Vec::new();
     let mut push = |at: usize, n: usize, fill: char, anchor: usize| {
@@ -363,14 +317,11 @@ fn pads_for(text: &str, cells_of: &[Cell], delim: bool, g: &Grid) -> Vec<Pad> {
     };
     for (j, c) in cells_of.iter().enumerate().take(g.aligns.len()) {
         let (w, cw) = (g.width[j], cells_drawn(&text[c.cs..c.ce]));
-        // The two ends of the cell, which is where both of its gaps take their
-        // style from — see `Pad`.
+        // The anchors of the cell's opening and closing gap; see `Pad`.
         let (head, tail) = (c.cs - c.lead, (c.ce + c.trail).saturating_sub(1));
         if delim {
-            // The delimiter row takes no spaces: it grows its own rule, so the
-            // dash run extends and a `:` stays on the end it marks. Filling it
-            // with the column's gaps instead would break the table's one
-            // horizontal line, and would widen the whole table to make room.
+            // Dashes, not spaces: spaces would break the table's one horizontal
+            // rule and widen the table to fill. A `:` stays on the end it marks.
             let at = text[c.cs..c.ce].rfind('-').map_or(c.ce, |i| c.cs + i + 1);
             let n = w.saturating_sub(c.lead + cw + c.trail);
             push(at, n, '-', at.saturating_sub(1));
@@ -392,8 +343,6 @@ fn pads_for(text: &str, cells_of: &[Cell], delim: bool, g: &Grid) -> Vec<Pad> {
     out
 }
 
-/// The padding for every line of one table, or `None` when there is nothing to
-/// align — no delimiter row, or a table already laid out by hand.
 fn align(texts: &[String], starts: &[usize]) -> Option<Vec<Option<Padding>>> {
     let rows: Vec<Vec<Cell>> = texts
         .iter()
@@ -471,7 +420,6 @@ mod tests {
     use super::*;
     use crate::blocks;
 
-    /// Render a document's tables the way the source view would, at `width`.
     fn render(src: &str, width: usize) -> Vec<String> {
         let lines: Vec<String> = src.lines().map(ToString::to_string).collect();
         let tables = Tables::new(&lines, &blocks::parse_tree(src));
@@ -509,21 +457,11 @@ mod tests {
         assert!(bars.windows(2).all(|w| w[0] == w[1]), "{out:#?}");
     }
 
-    /// `a_table_that_fits_lines_its_pipes_up` compares *byte* offsets, which is
-    /// only the same question for a table whose every character is one byte and
-    /// one cell — and every fixture in this module was ASCII. A `|` lines up
-    /// with another `|` when the terminal puts them in the same column, so this
-    /// asks in columns.
-    ///
-    /// The row that told the two apart is one with a halfwidth katakana and its
-    /// dakuten in it. `cells_claimed` calls `U+FF9E` zero-width, so `ｶﾞｶﾞｶﾞ` was
-    /// costed at 3 cells where the terminal draws 6; the cell was then padded to
-    /// fill a column sized for 3, drew 3 columns wider than that, and put its
-    /// closing pipe three places right of every other row's.
+    /// The test above compares bytes, so it only proves ASCII. This one compares
+    /// drawn columns.
     #[test]
     fn a_table_lines_its_pipes_up_in_the_columns_the_terminal_draws() {
-        // One cell of one row is the whole difference; everything else is ASCII,
-        // so a column that moves has moved because of this cell.
+        // Everything else is ASCII, so a moved column is this cell's doing.
         let src = "\
 | id | name | ok |
 |---|---|---|
@@ -532,7 +470,6 @@ mod tests {
 ";
         let out = render(src, 80);
         assert_ne!(out, src.lines().collect::<Vec<_>>(), "left unaligned");
-        // Where the terminal puts each `|`, rather than which byte it is.
         let columns = |l: &str| -> Vec<usize> {
             super::bars(l)
                 .into_iter()
@@ -549,21 +486,16 @@ mod tests {
         }
     }
 
-    /// Aligning widens a table. Past the pane it would have to wrap, and a
-    /// grid cut by a wrap is worse than a ragged one — so it is left alone.
     #[test]
     fn a_table_too_wide_to_align_is_left_ragged() {
         assert_eq!(render(RAGGED, 20), RAGGED.lines().collect::<Vec<_>>());
-        // The same table one cell under its aligned width is still left alone.
         let need = render(RAGGED, 80)[0].chars().count();
         assert_eq!(render(RAGGED, need - 1), RAGGED.lines().collect::<Vec<_>>());
         assert_ne!(render(RAGGED, need), RAGGED.lines().collect::<Vec<_>>());
     }
 
-    /// `extents` needs the header row to cover the delimiter row to see a table
-    /// at all. `blocks.rs` only stretched it when a next row existed, so a
-    /// header-only table came out one line long, `align` refused it, and it
-    /// rendered ragged at every width.
+    /// `blocks.rs` must extend a header-only table over its delimiter row. Without
+    /// that the table ends one line early and `align` refuses it.
     #[test]
     fn a_header_only_table_is_still_aligned() {
         let src = "| id | description |\n|---|---|\n";
@@ -576,15 +508,8 @@ mod tests {
         );
     }
 
-    /// `extents` merged on contiguous line numbering alone, and its doc comment
-    /// treated the converse as given. A blockquote ends a top-level table
-    /// without a blank line, so the quoted table's first row lands on the line
-    /// straight after it and the two merged: `align` found the *outer* table's
-    /// delimiter row and padded the quoted rows to the outer grid, giving the
-    /// quoted delimiter row space padding instead of its own rule.
-    ///
-    /// Pinned here: `extents` hands `align` two tables rather than one, and the
-    /// quoted one keeps its markers and its own rule.
+    /// A blockquote can start on the line after the outer table ends; merged, the
+    /// outer rule would pad the quoted rows.
     #[test]
     fn a_quoted_table_is_not_merged_into_the_one_above_it() {
         let src =
@@ -598,17 +523,14 @@ mod tests {
                 i + 1
             );
         }
-        // The quoted delimiter row keeps a rule, not the outer grid's spaces.
         assert!(
             !out[4].contains("- "),
             "rule padded with spaces: {:?}",
             out[4]
         );
-        // …and is aligned to its own grid, not left ragged.
         assert_pipes_line_up(&out[3..]);
     }
 
-    /// Line ranges of the tables `extents` finds in `src`.
     fn ext(src: &str) -> Vec<(usize, usize)> {
         extents(&blocks::parse_tree(src))
             .into_iter()
@@ -616,15 +538,6 @@ mod tests {
             .collect()
     }
 
-    /// Two footnote definitions, each opening a table on its label line, with
-    /// nothing between them. `extents` joined line-contiguous `table-row`
-    /// units at one container depth, and these are both: one grid of four
-    /// lines, the second header padded to the first table's columns and its
-    /// own delimiter row padded with spaces as if it were a body row.
-    ///
-    /// Tables from the tree's `table` nodes cannot run together, and comrak's
-    /// habit of moving footnote definitions to the end of the document is why
-    /// the list is sorted afterwards.
     #[test]
     fn adjacent_tables_in_footnotes_stay_two_tables() {
         let src = "[^1]: | a | b |\n      |---|---|\n[^2]: | cccccc | d |\n      |---|---|\n\nx[^1][^2]\n";
@@ -635,17 +548,12 @@ mod tests {
                 assert!(!l.contains("- "), "rule padded with spaces: {out:#?}");
             }
         }
-        // Each table on its own grid: header and rule one width per table, and
-        // the first never widened to fit `cccccc`.
         let w = |i: usize| out[i].chars().count();
         assert_eq!(w(0), w(1), "{out:#?}");
         assert_eq!(w(2), w(3), "{out:#?}");
         assert!(w(0) < w(2), "first table padded to the second: {out:#?}");
     }
 
-    /// A table inside a list item is not row units — the item covers it — so
-    /// an `extents` built from `table-row` units never saw it, and it was
-    /// never aligned. From the tree it is one table like any other.
     #[test]
     fn a_table_inside_a_list_item_is_aligned() {
         let src = "- x\n\n  | a | bbbb |\n  |---|---|\n  | ccccc | d |\n";
@@ -660,12 +568,6 @@ mod tests {
         assert!(bars.windows(2).all(|w| w[0] == w[1]), "{out:#?}");
     }
 
-    /// `row_cells` read every line from byte 0, so the `> ` in front of a
-    /// quoted row was a first cell. On the delimiter row that cell is not a
-    /// rule, `is_delimiter` said no, and `align` gave up: a table inside a
-    /// blockquote rendered exactly as typed at every width. The same went for
-    /// a table opening on a footnote label's line, whose first "cell" was
-    /// `[^1]: `. A row now begins where comrak says its node begins.
     #[test]
     fn a_table_inside_a_container_is_aligned_from_its_first_pipe() {
         for src in [
@@ -678,9 +580,7 @@ mod tests {
             let out = render(src, 80);
             let lines: Vec<&str> = src.lines().collect();
             assert_ne!(out, lines, "left unaligned: {src:?}");
-            // Aligned means every row's pipes sit at the same offsets past its
-            // container chrome. The chrome itself may differ row to row and is
-            // never touched: insertion only.
+            // The chrome may differ row to row and is never touched.
             let mut pipes = Vec::new();
             for (o, i) in out.iter().zip(&lines) {
                 if !i.contains('|') {
@@ -699,13 +599,8 @@ mod tests {
         }
     }
 
-    /// GFM allows a table row up to three spaces of indentation and comrak
-    /// keeps it in the table. `extents` compared the container prefix as text,
-    /// so one space read as a different container: the table came apart into
-    /// `[(1,2), (3,3), (4,4)]`, the two one-line pieces had no delimiter row
-    /// between them, `align` refused both, and the screen showed a header and
-    /// rule padded to each other above two rows left as they lay — worse than
-    /// no split-detection at all.
+    /// A row indented up to three spaces (GFM) is still in its table. Split off,
+    /// the pieces lack a delimiter row and neither is aligned.
     #[test]
     fn a_row_indented_within_the_gfm_limit_stays_in_its_table() {
         for n in 0..=3 {
@@ -723,17 +618,13 @@ mod tests {
             );
             assert_eq!(out[1].chars().count(), w, "{n} spaces: {out:#?}");
             assert_eq!(out[3].chars().count(), w, "{n} spaces: {out:#?}");
-            // The indented row is padded to the same grid; the indentation
-            // markdown ignores is still on screen, because nothing here may
-            // delete a byte.
+            // Indentation markdown ignores is still on screen: insertion only.
             assert_eq!(out[2].chars().count(), w + n, "{n} spaces: {out:#?}");
         }
     }
 
-    /// Four spaces is an indented code block, which ends the table at the line
-    /// above — the row is not a row and the line after it is a paragraph. The
-    /// fix above turns on comrak's answer rather than on a count of spaces, so
-    /// pin which side of the limit comrak lands on.
+    /// Four spaces is an indented code block, which ends the table above it.
+    /// Pins comrak's side of the GFM limit.
     #[test]
     fn a_row_indented_past_the_gfm_limit_is_not_in_the_table() {
         let src = "| id | description |\n|---|---|\n    | 1 | short |\n| 22 | longer |\n";
@@ -745,11 +636,8 @@ mod tests {
         assert!((3..=4).all(|l| tables.pads(l, 80).is_none()));
     }
 
-    /// A quote marker may be followed by a space, a tab or nothing, and all
-    /// three are one container — so the rows either side of such a difference
-    /// are one table. A tab is the case a `['>', ' ']` scan gets backwards: it
-    /// stops there, so `>\t>` counts one marker instead of two and merges a
-    /// doubly quoted table into the singly quoted one above it.
+    /// A tab after `>` is the same container as a space, so it must not stop the
+    /// depth count.
     #[test]
     fn quote_markers_are_compared_by_depth_not_by_their_spacing() {
         let one = ">| q | w |\n> |---|---|\n>\t| e | r |\n>  | t | y |\n";
@@ -759,8 +647,6 @@ mod tests {
         assert_eq!(ext(two), [(1, 2), (3, 4)]);
     }
 
-    /// Spaces in the rule would read as a hole in the table's one horizontal
-    /// line, so the delimiter row grows dashes instead.
     #[test]
     fn the_delimiter_row_is_padded_with_its_own_rule() {
         let rule = &render(RAGGED, 80)[1];
@@ -769,8 +655,6 @@ mod tests {
         assert!(rule.ends_with("---|"), "{rule}");
     }
 
-    /// Padding to the widest *content* alone lines the pipes up and leaves the
-    /// text ragged inside them. Each of the three runs gets its own maximum.
     #[test]
     fn rows_that_disagree_about_separator_spacing_still_line_up() {
         let out = render("|a|bb|\n|---|---|\n| ccc | d |\n", 40);
@@ -788,8 +672,6 @@ mod tests {
         assert!(out[0].contains("|  a  |"), "{}", out[0]);
     }
 
-    /// A table laid out by hand needs no padding at all, and must not be given
-    /// a padded row that says otherwise.
     #[test]
     fn an_already_aligned_table_is_not_touched() {
         let src = "| a  | bb |\n| -- | -- |\n| cc | d  |\n";
@@ -798,8 +680,6 @@ mod tests {
         assert!((1..=3).all(|l| tables.pads(l, 80).is_none()));
     }
 
-    /// `|---|` inside a fence is text. The extents come from comrak, which is
-    /// the only thing that knows the difference.
     #[test]
     fn a_delimiter_row_inside_a_code_fence_is_not_a_table() {
         let src = "```\n| a | b |\n|---|---|\n| c | dddddd |\n```\n";
@@ -808,14 +688,11 @@ mod tests {
         assert!((1..=5).all(|l| tables.pads(l, 80).is_none()));
     }
 
-    /// An escaped pipe is content, not a column boundary.
     #[test]
     fn an_escaped_pipe_does_not_open_a_column() {
         assert_eq!(bars(r"| a \| b | c |"), [0, 9, 13]);
     }
 
-    /// Rows are allowed to be short, and a short row must not drag the columns
-    /// it does not reach out of line.
     #[test]
     fn a_row_with_too_few_cells_is_padded_as_far_as_it_goes() {
         let out = render("| a | b |\n|---|---|\n| cccc |\n| e | ffff |\n", 40);
