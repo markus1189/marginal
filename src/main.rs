@@ -28,14 +28,13 @@ struct Args {
     file: String,
     result: Option<String>,
     label: Option<String>,
-    /// `None` means "ask the extension", resolved once in `main` so the dump
-    /// and the TUI cannot answer it differently.
+    /// `None` means ask the extension.
     format: Option<Format>,
     dump: bool,
     pretty: bool,
 }
 
-/// `std::env::args()` panics on a non-UTF-8 argument (exit 101, where the contract is 0, 1 or 2). Linux filenames are arbitrary bytes, so a shell glob can produce one.
+/// `std::env::args()` panics on non-UTF-8 input, and a shell glob can produce such a filename.
 fn argv_utf8(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Vec<String>, String> {
     args.map(|a| {
         a.into_string()
@@ -44,9 +43,7 @@ fn argv_utf8(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Vec<Strin
     .collect()
 }
 
-/// A flag never takes another flag as its value: `--result --label o.json` must be
-/// an error, not a file named `--label`. `flag=value` takes anything verbatim, which
-/// is the spelling for a value that starts with a dash, such as a label `-WIP`.
+/// A flag never takes another flag as its value; `flag=value` is the escape for a dash-led value.
 fn value(next: Option<String>, flag: &str, needs: &str) -> Result<String, String> {
     match next {
         None => Err(format!("{flag} needs {needs}")),
@@ -57,15 +54,12 @@ fn value(next: Option<String>, flag: &str, needs: &str) -> Result<String, String
     }
 }
 
-/// `Ok(None)` means help was asked for. Argv is a parameter so the tests walk the same
-/// path as `main`. Decoding happens before any flag is read, so an undecodable argument
-/// is an error even alongside `--help`.
+/// Decodes every argument before reading any flag, so a bad one is an error even beside `--help`.
 fn parse_args(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Option<Args>, String> {
     parse_argv(argv_utf8(argv)?)
 }
 
-/// A closed set of values, so a typo is refused here. An unknown name would otherwise
-/// open the file with the wrong backend, quietly.
+/// An unknown name is an error, not a fallback to the extension, which would open the file with the wrong backend silently.
 fn named_format(name: &str) -> Result<Format, String> {
     Format::from_name(name).ok_or_else(|| {
         format!(
@@ -82,8 +76,7 @@ fn parse_argv(argv: Vec<String>) -> Result<Option<Args>, String> {
     let mut format = None;
     let mut dump = false;
     let mut pretty = true;
-    // `--` ends the flags; only the first one counts. An `=` after a flag that takes no
-    // value is still an unknown flag.
+    // Only value-taking flags accept `=`: `--raw=1` is an unknown flag.
     let mut ended = false;
     let mut it = argv.into_iter();
     let mut operand = |a: String| match file.replace(a) {
@@ -131,13 +124,10 @@ fn parse_argv(argv: Vec<String>) -> Result<Option<Args>, String> {
     }))
 }
 
-/// The file `fs::write` would touch: `path`, or the far end of its symlink chain. Only the
-/// last component is followed. A cycle exhausts the 40-hop cap and `preflight`'s open
-/// reports it as `ELOOP`.
+/// The far end of the symlink chain: renaming onto `path` itself would replace the link.
 fn write_target(path: &std::path::Path) -> std::path::PathBuf {
     let mut p = path.to_path_buf();
     for _ in 0..40 {
-        // Not a symlink (or unreadable): this is the end of the chain.
         let Ok(link) = std::fs::read_link(&p) else {
             break;
         };
@@ -149,12 +139,10 @@ fn write_target(path: &std::path::Path) -> std::path::PathBuf {
     p
 }
 
-/// Can `path` be written? Asked before the session, so an unwritable `--result` fails now
-/// rather than after the review is done.
+/// Fails now, before the session, rather than after the review.
 ///
-/// Creates and removes nothing at `path`, so a dangling symlink stays dangling. The directory
-/// is probed with a file of our own, because `write_atomic` renames a temporary file beside
-/// the target.
+/// Creates nothing at `path`, so a dangling symlink stays dangling. The directory gets a probe
+/// file of its own, because `write_atomic` renames into it.
 fn preflight(path: &str) -> io::Result<()> {
     let target = write_target(std::path::Path::new(path));
 
@@ -167,8 +155,7 @@ fn preflight(path: &str) -> io::Result<()> {
     let Some(dir) = containing_dir(&target) else {
         return Err(absent.unwrap_or_else(|| io::Error::other("names no file")));
     };
-    // Pid and clock: unique against every other process and against a probe an
-    // earlier run was killed before removing.
+    // Pid and clock, so a probe left by a killed run cannot collide with this one.
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
@@ -184,8 +171,7 @@ fn preflight(path: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// The directory a file at `target` lives in — `.` for a bare name — or `None`
-/// when `target` names no file at all (`""`, `/`, `..`).
+/// `.` for a bare name, because `Path::parent` returns `""`, which `open` rejects.
 fn containing_dir(target: &std::path::Path) -> Option<&std::path::Path> {
     target.file_name()?;
     let dir = target.parent()?;
@@ -196,11 +182,8 @@ fn containing_dir(target: &std::path::Path) -> Option<&std::path::Path> {
     })
 }
 
-/// Replace the file `path` resolves to with `contents`, all or nothing.
-///
-/// `fs::write` truncates before it writes, so a kill or full disk mid-write leaves a torn result
-/// that a launcher would read as a verdict. Renaming a temporary file over the far end of the
-/// symlink chain leaves a reader the old file or the new one, and keeps the links.
+/// Writes a temporary file and renames it over the target. `fs::write` truncates first, so a kill
+/// mid-write leaves a torn result that a launcher would read as a verdict.
 fn write_atomic(path: &str, contents: &str) -> io::Result<()> {
     use io::Write as _;
     let target = write_target(std::path::Path::new(path));
@@ -242,7 +225,6 @@ fn write_atomic(path: &str, contents: &str) -> io::Result<()> {
 }
 
 /// `final` separates a verdict from a snapshot: only the write after the human quits says `true`.
-/// The rest keep the annotations on disk if the session is killed outright.
 #[derive(serde::Serialize)]
 struct Saved {
     #[serde(flatten)]
@@ -259,8 +241,7 @@ fn result_json(app: &App, done: bool) -> String {
     serde_json::to_string_pretty(&saved).expect("an Outcome always serialises")
 }
 
-/// Keeps the result file in step with the annotations. Writes only when the snapshot changed,
-/// so an untouched session leaves no file.
+/// Writes only on change: an untouched session must leave no file.
 struct Autosave<'a> {
     path: Option<&'a str>,
     last: String,
@@ -278,7 +259,7 @@ impl<'a> Autosave<'a> {
         if now == self.last {
             return;
         }
-        // Not fatal: `finish` retries, and stdout is the rescue if that fails too.
+        // Not fatal: `finish` retries the write.
         match write_atomic(path, &now) {
             Ok(()) => self.last = now,
             Err(e) => app.status = format!("autosave failed: {e}"),
@@ -286,11 +267,7 @@ impl<'a> Autosave<'a> {
     }
 }
 
-/// Would writing the result to `result` overwrite the document under review?
-///
-/// Compared by device and inode of the file the write would land on, so a hard link, a `./`
-/// spelling or a symlink to the document is caught. A target that does not exist yet cannot
-/// be the document. Anything this cannot stat is left for `preflight` to report.
+/// Compares device and inode, not paths: a hard link or a `./` spelling must not slip past a string compare.
 #[cfg(unix)]
 fn clobbers_input(input: &str, result: &str) -> bool {
     use std::os::unix::fs::MetadataExt as _;
@@ -301,8 +278,7 @@ fn clobbers_input(input: &str, result: &str) -> bool {
     }
 }
 
-/// Elsewhere there is no inode to ask, so the canonical paths stand in: a hard
-/// link gets through there, a symlink and a second spelling do not.
+/// Off unix there is no inode, so a hard link to the document slips through; canonical paths catch the rest.
 #[cfg(not(unix))]
 fn clobbers_input(input: &str, result: &str) -> bool {
     let target = write_target(std::path::Path::new(result));
@@ -390,14 +366,13 @@ fn main() -> ExitCode {
         }
     };
 
-    // `finish` is the last thing standing between the annotations and the void: a panic in
-    // it exits 2 with the autosave on disk, not 101.
+    // Catches a panic in `finish`: the exit is 2 with the autosave on disk, not 101.
     let (feedback, code) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         finish(&app, args.result.as_deref(), &end)
     }))
     .unwrap_or_else(|_| (String::new(), 2));
     if !feedback.is_empty() {
-        // Not `print!`: it panics when stdout is gone, and after a hangup it is.
+        // `write_all`, not `print!`: `print!` panics on a closed stdout.
         use io::Write as _;
         let mut out = io::stdout();
         let _ = out.write_all(feedback.as_bytes());
@@ -412,12 +387,10 @@ fn say(msg: &str) {
     let _ = writeln!(io::stderr(), "marginal: {msg}");
 }
 
-/// Writes the result file if one was asked for, then returns what belongs on stdout and the
-/// exit code instead of printing them. Returning is the point: a failed write must still hand
+/// Returns the stdout text and exit code rather than printing them: a failed write must still hand
 /// back the markdown, the only copy of the annotations.
 ///
-/// Every ending comes through here. Only a quit is the human's verdict (`final: true`, exit
-/// 0 or 1); every other ending writes `final: false` and exits 2.
+/// Only a quit writes `final: true`.
 fn finish(app: &App, result: Option<&str>, end: &End) -> (String, u8) {
     if matches!(end, End::Aborted) {
         return (String::new(), abandon(result));
@@ -442,8 +415,7 @@ fn finish(app: &App, result: Option<&str>, end: &End) -> (String, u8) {
     (feedback, code)
 }
 
-/// The ending for `Q`. Removes the autosave: no file is the "no verdict" contract, and an
-/// empty `final: true` would read as approval.
+/// Removes the autosave rather than writing an empty verdict: `final: true` with no annotations reads as approval.
 fn abandon(result: Option<&str>) -> u8 {
     if let Some(path) = result {
         match std::fs::remove_file(path) {
@@ -456,13 +428,13 @@ fn abandon(result: Option<&str>) -> u8 {
     2
 }
 
-/// How often the loop wakes without input, to notice a signal or a terminal that has gone.
+/// Wake interval without input, so a signal or a hangup is noticed.
 const TICK: Duration = Duration::from_millis(200);
 
 #[derive(Debug)]
 enum End {
     Quit,
-    /// `Q`: the human's own, and deliberately not a verdict.
+    /// `Q`: deliberately not a verdict.
     Aborted,
     Signal(usize),
     Failed(io::Error),
@@ -484,9 +456,8 @@ impl End {
     }
 }
 
-/// The signals that end a session through `finish` instead of killing it with
-/// the review in memory. SIGINT is here although raw mode turns `C-c` into a
-/// key, because `kill -INT` and a parent's process-group interrupt still send it.
+/// SIGINT stays although raw mode turns `C-c` into a key: `kill -INT` and a parent's process-group
+/// interrupt still send it.
 #[cfg(unix)]
 const STOP_SIGNALS: [i32; 3] = [
     signal_hook::consts::SIGTERM,
@@ -507,9 +478,8 @@ fn signal_name(n: usize) -> String {
     }
 }
 
-/// Records a stop signal in `stop` instead of letting its default action kill the process,
-/// which would lose the annotations and leave the terminal raw. The handler only stores an
-/// atomic, the one thing a signal handler can soundly do; the loop reads it every `TICK`.
+/// Records the signal rather than letting its default action kill the process, which would lose the
+/// annotations. The handler only stores an atomic: nothing else is sound inside a signal handler.
 fn catch_stop_signals(stop: &Arc<AtomicUsize>) -> io::Result<()> {
     for sig in STOP_SIGNALS {
         let n = usize::try_from(sig).map_err(io::Error::other)?;
@@ -518,18 +488,16 @@ fn catch_stop_signals(stop: &Arc<AtomicUsize>) -> io::Result<()> {
     Ok(())
 }
 
-/// What the session loop needs from a terminal. A trait so the loop runs headless under `cargo test`.
+/// A trait so the loop runs headless under `cargo test`.
 trait Screen {
     fn draw(&mut self, app: &mut App) -> io::Result<()>;
     fn next(&mut self, wait: Duration) -> io::Result<Option<Event>>;
     fn alive(&self) -> bool;
 }
 
-/// The session: draw, wait, act, until something ends it. Every way out is an `End` for
-/// `finish`; nothing returns early with the review in memory.
+/// Every exit is an `End` for `finish` rather than an early `?`, so the review is still written.
 ///
-/// A panic inside is caught as `End::Panicked`. `AssertUnwindSafe` is sound: only the annotation
-/// list is read afterwards, and it is already on disk.
+/// `AssertUnwindSafe` holds because only the annotations are read afterwards, and autosave already wrote them.
 fn run_loop(
     app: &mut App,
     screen: &mut impl Screen,
@@ -580,26 +548,21 @@ fn run(app: &mut App, result: Option<&str>) -> io::Result<End> {
     let mut tty = Tty::open()?;
     let mut save = Autosave::new(app, result);
     let end = run_loop(app, &mut tty, &stop, &mut save);
-    // Restored before `finish` prints, so its output lands on the normal screen.
+    // Dropped before `finish` prints, or its output lands on the alternate screen.
     drop(tty);
     Ok(end)
 }
 
-/// The real terminal: raw mode, the alternate screen and bracketed paste, for as long as this
-/// value lives, however the session ends.
+/// Bracketed paste is required: without it a newline in a paste is an Enter that commits the comment.
 ///
-/// Bracketed paste: without it the first newline in a paste is an Enter that commits the
-/// comment, and the rest runs as Normal-mode keys (`x` removes an annotation).
-///
-/// Set up by hand, not with `ratatui::init`, whose teardown `eprintln!`s (see `say`). The
-/// `Terminal` is never dropped: its `Drop` only shows the cursor, which `restore_tty` does.
+/// Set up by hand, not with `ratatui::init`, whose teardown `eprintln!`s (see `say`).
 struct Tty {
     terminal: std::mem::ManuallyDrop<ratatui::DefaultTerminal>,
     scroll: app::Anchor,
     events: mpsc::Receiver<io::Result<Event>>,
 }
 
-/// Undoes everything `Tty::open` did, ignoring every error: this runs on a dying terminal as often as a live one.
+/// Ignores every error: it runs on a dying terminal too.
 fn restore_tty() {
     use crossterm::{cursor::Show, event::DisableBracketedPaste, terminal::LeaveAlternateScreen};
     let _ = crossterm::terminal::disable_raw_mode();
@@ -614,7 +577,7 @@ fn restore_tty() {
 impl Tty {
     fn open() -> io::Result<Self> {
         use crossterm::{event::EnableBracketedPaste, terminal::EnterAlternateScreen};
-        // Restore before the default hook prints, so a panic message lands on the normal screen.
+        // Restore before the default hook prints, or a panic lands on the alternate screen.
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             restore_tty();
@@ -640,12 +603,8 @@ impl Drop for Tty {
     }
 }
 
-/// Terminal events, read on a thread of their own and handed over a channel.
-///
-/// Not `event::poll` on the main thread: crossterm's unix reader never returns once the terminal
-/// has hung up. It spins on `Ok(0)` or `EIO` with no timeout (measured: one core, indefinitely,
-/// with SIGHUP ignored). Here the main thread waits with a timeout, so it can notice the hangup;
-/// the spinning reader dies with the process.
+/// Not `event::poll` on the main thread: crossterm's unix reader spins on `Ok(0)` or `EIO` with no
+/// timeout once the terminal hangs up (measured: one core, SIGHUP ignored).
 fn spawn_reader() -> mpsc::Receiver<io::Result<Event>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || loop {
@@ -674,14 +633,13 @@ impl Screen for Tty {
         }
     }
 
-    /// `isatty` (`TCGETS`) fails with `EIO` once the terminal has hung up, whether or not a SIGHUP reached us.
+    /// Detects a hangup without relying on SIGHUP: `isatty` fails once the terminal is gone.
     fn alive(&self) -> bool {
         io::IsTerminal::is_terminal(&io::stdout())
     }
 }
 
-/// One terminal event. Key releases and repeats, focus, mouse and resize carry
-/// nothing to act on — a resize is picked up by the redraw every event causes.
+/// Only presses act: a release would double every key where the terminal reports releases.
 fn handle_event(app: &mut App, ev: Event) {
     match ev {
         Event::Key(k) if k.kind == KeyEventKind::Press => handle_key(app, k),
@@ -690,7 +648,7 @@ fn handle_event(app: &mut App, ev: Event) {
     }
 }
 
-/// Text for the comment editor only. Elsewhere it is dropped with a status line, never replayed as keys.
+/// Never replayed as keys: a pasted `x` would remove an annotation.
 fn handle_paste(app: &mut App, s: &str) {
     match &app.mode {
         Mode::Input(_) => app.editor.paste(s),
@@ -702,9 +660,9 @@ fn handle_key(app: &mut App, k: KeyEvent) {
     let code = k.code;
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     let alt = k.modifiers.contains(KeyModifiers::ALT);
-    // Modifiers are tested as a set, so an unbound chord never reaches its unmodified key. SHIFT
-    // is not a chord: crossterm sets it on every uppercase char. A denylist of ALT and CONTROL let
-    // SUPER through. CONTROL keeps its meaning with other modifiers, since `Esc` then `C-c` is CONTROL|ALT.
+    // SHIFT is not a chord: crossterm sets it on every capital, so it is subtracted first.
+    // Chords are tested as a set: a denylist of ALT and CONTROL let SUPER through. CONTROL still
+    // counts with other modifiers, since `Esc` then `C-c` arrives as CONTROL|ALT.
     let unbound = !ctrl && !(k.modifiers - KeyModifiers::SHIFT).is_empty();
     let abort_armed = app.exit == Exit::Running { armed: true };
     if abort_armed {
@@ -716,8 +674,7 @@ fn handle_key(app: &mut App, k: KeyEvent) {
             let e = &mut app.editor;
             match code {
                 KeyCode::Enter => app.commit_comment(),
-                // Raw mode delivers C-c as a key, not a signal. Unbound, it
-                // does nothing at all — so bind it to the obvious thing.
+                // Raw mode sends `C-c` as a key, not SIGINT, so it must be bound here.
                 KeyCode::Esc => app.cancel_input(),
                 KeyCode::Char('c') if ctrl => app.cancel_input(),
 
@@ -746,8 +703,8 @@ fn handle_key(app: &mut App, k: KeyEvent) {
                 KeyCode::Right => e.right(),
                 KeyCode::Home => e.home(),
                 KeyCode::End => e.end(),
-                // Up and Down move a row and reach the history only from the first or last one.
-                // `C-p` and `C-n` are always history: Up used to swap a multi-line draft for an older comment.
+                // C-p and C-n are always history: Up must not swap a multi-line draft
+                // for an older comment.
                 KeyCode::Up => {
                     if !e.up() {
                         e.history_prev();
@@ -759,40 +716,35 @@ fn handle_key(app: &mut App, k: KeyEvent) {
                     }
                 }
 
-                // Modifier chords we do not bind are not text. SHIFT stays allowed, or no capital could be typed.
+                // SHIFT stays allowed, or no capital could be typed.
                 KeyCode::Char(c) if !ctrl && !unbound => e.insert(c),
                 _ => {}
             }
         }
-        // Emergency exit. Raw mode delivers C-c as a keystroke, not SIGINT, so this is the only
-        // way out. It must sit ahead of the ALT guard below: `Esc` then `C-c` arrives as CONTROL|ALT.
+        // Must come before the `unbound` guard: `Esc` then `C-c` arrives as CONTROL|ALT.
         Mode::Normal if ctrl && code == KeyCode::Char('c') => app.exit = Exit::Quit,
-        // Normal mode binds no ALT chord, and the arms below match `code` alone, so without this
-        // guard `M-x` would reach plain `x`.
+        // Without this guard `M-x` reaches plain `x`: the arms below match `code` alone.
         Mode::Normal if unbound => {}
-        // The peek overlay swallows keys: j/k scroll it rather than the cursor underneath.
         Mode::Normal if matches!(app.overlay, Overlay::Peek { .. }) => match code {
             KeyCode::Char('z' | 'q') | KeyCode::Esc if !ctrl => app.toggle_peek(),
             KeyCode::Char('j') | KeyCode::Down if !ctrl => app.scroll_peek(1),
             KeyCode::Char('k') | KeyCode::Up if !ctrl => app.scroll_peek(-1),
             _ => {}
         },
-        // Like peek, the help overlay swallows every key but its own: a key acting underneath it
-        // would act on something the reader cannot see.
+        // Keys must not act underneath the overlay: the reader cannot see what they would change.
         Mode::Normal if matches!(app.overlay, Overlay::Help { .. }) => match code {
             KeyCode::Char('?' | 'q') | KeyCode::Esc if !ctrl => app.toggle_help(),
             KeyCode::Char('j') | KeyCode::Down if !ctrl => app.scroll_help(1),
             KeyCode::Char('k') | KeyCode::Up if !ctrl => app.scroll_help(-1),
             _ => {}
         },
-        // Paging. C-f/C-b keep two lines of overlap, as vim does.
         Mode::Normal if ctrl => match code {
             KeyCode::Char('d') => app.page(1, true),
             KeyCode::Char('u') => app.page(-1, true),
             KeyCode::Char('f') => app.page(1, false),
             KeyCode::Char('b') => app.page(-1, false),
-            // Display-row motion: `j`/`k` step a source line, which can wrap to thousands of rows.
-            // Not `gj`/`gk`, since `g` is already first line.
+            // `C-n`/`C-p` move display rows: `j`/`k` step a whole source line, which can wrap to thousands of rows.
+            // `g` is taken, so no `gj`.
             KeyCode::Char('n') => app.move_row(1),
             KeyCode::Char('p') => app.move_row(-1),
             _ => {}
@@ -828,13 +780,13 @@ fn handle_key(app: &mut App, k: KeyEvent) {
             KeyCode::Char('n') => app.place("no"),
             KeyCode::Char('.') => app.repeat(),
             KeyCode::Char('x') => app.remove_at_cursor(),
-            // Edit in place: the line's annotation, or the newest general one.
             KeyCode::Char('e') => app.edit_at_cursor(),
             KeyCode::Char('E') => app.edit_general(),
-            // `]`/`[` rather than `n`/`N`: vim uses brackets for hunks, and `n` is `no`.
+            // `n` is already `no`, hence brackets (vim uses them for hunks).
             KeyCode::Char(']') => app.goto_mark(1),
             KeyCode::Char('[') => app.goto_mark(-1),
-            // Own pair, so a long numbered plan cannot bury the questions. `$` costs end-of-line here; `End` remains.
+            // Own pair, so a long numbered plan cannot bury the questions.
+            // `$` is not end-of-line here: `End` still is.
             KeyCode::Char('$') => app.goto_step(1),
             KeyCode::Char('#') => app.goto_step(-1),
             KeyCode::Char('?') => app.toggle_help(),
@@ -855,7 +807,7 @@ mod tests {
         p
     }
 
-    /// Empty and private to one test: several tests assert that no stray file appears.
+    /// Per-test directory: tests asserting that no stray file appears would race on a shared one.
     fn scratch(name: &str) -> std::path::PathBuf {
         let d = tmp(name);
         let _ = std::fs::remove_dir_all(&d);
@@ -879,13 +831,11 @@ mod tests {
             "pre-flight left a file behind, so its absence no longer means the TUI never ran"
         );
 
-        // An existing result file is checked for writability, not emptied.
         std::fs::write(&good, "keep").unwrap();
         assert!(preflight(good.to_str().unwrap()).is_ok());
         assert_eq!(std::fs::read_to_string(&good).unwrap(), "keep");
         let _ = std::fs::remove_file(&good);
 
-        // An empty result path is refused as well.
         assert!(preflight("").is_err());
     }
 
@@ -926,7 +876,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The property is absolute, not statistical.
     #[test]
     fn preflight_destroys_no_file_it_did_not_create() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1005,8 +954,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Goes through `parse_args`, not `argv_utf8`. The wiring is what can regress: a call site that
-    /// calls `std::env::args()` again would bring the panic back with every decoder test still green.
     #[cfg(unix)]
     #[test]
     fn a_non_utf8_argument_reaches_the_parser_as_an_error_not_a_panic() {
@@ -1028,8 +975,7 @@ mod tests {
             assert!(err.contains('\u{fffd}'), "{case:?}: {err}");
         }
 
-        // …and a decodable list still parses, so "reject everything" cannot
-        // pass this test.
+        // Without this, rejecting every argument would pass the test.
         let a = parse_args([ok("--label"), ok("WIP"), ok("f.md")].into_iter())
             .unwrap()
             .unwrap();
@@ -1055,7 +1001,6 @@ mod tests {
         assert_eq!(a.label.as_deref(), Some("PLAN.md"));
         assert_eq!(a.file, "f.md");
 
-        // The refusal names the `=` spelling, so the guard is a spelling rule, not a ban.
         let e = argv(&["--label", "-WIP", "f.md"]).err().unwrap();
         assert!(e.contains("--label=-WIP"), "{e}");
     }
@@ -1074,12 +1019,10 @@ mod tests {
             Some(Format::Markdown)
         );
 
-        // `=` takes its value verbatim, so it reaches `named_format` without the dash guard.
         for bad in [
             vec!["--format", "latex", "f.tex"],
             vec!["--format=latex", "f.tex"],
             vec!["--format=", "f.tex"],
-            // Right idea, wrong spelling: the extension, not the format name.
             vec!["--format=md", "f.md"],
         ] {
             let e = argv(&bad).err().unwrap_or_else(|| panic!("{bad:?} parsed"));
@@ -1091,18 +1034,13 @@ mod tests {
         assert!(argv(&["f.md", "--format"]).is_err());
     }
 
-    /// Without `--`, a file whose name starts with a dash cannot be named at all.
     #[test]
     fn a_double_dash_ends_the_flags() {
         let file = |a: &[&str]| argv(a).unwrap().unwrap().file;
 
         assert_eq!(file(&["--", "-notes.md"]), "-notes.md");
-        // Past the marker, a flag is a filename — including `-h`, which would
-        // otherwise print the usage and exit 0 with nothing read.
         assert_eq!(file(&["--", "-h"]), "-h");
         assert_eq!(file(&["--", "--label"]), "--label");
-        // Only the first `--` is the marker; the second is an ordinary operand
-        // — so `-- -- f.md` names two files, which is refused like any two.
         assert_eq!(file(&["--", "--"]), "--");
         assert!(argv(&["--", "--", "f.md"]).is_err());
         let a = argv(&["--raw", "--label", "PLAN.md", "--", "-f.md"])
@@ -1113,13 +1051,9 @@ mod tests {
         assert!(!a.pretty);
 
         assert!(argv(&["--"]).is_err());
-        // And it is not a value: `--result --` is the mistake the value guard
-        // exists to catch, not a request for a file named `--`. Say
-        // `--result=--` if that is really what you meant.
         assert!(argv(&["--result", "--", "f.md"]).is_err());
     }
 
-    /// Two operands are refused rather than resolved to the last one: a glob matching two files must not decide which one is reviewed.
     #[test]
     fn a_second_file_is_refused_not_silently_preferred() {
         for bad in [
@@ -1231,7 +1165,6 @@ mod tests {
         app
     }
 
-    /// `Q` throws away work nothing brings back, so over annotations it needs a second `Q` in a row. Any other key disarms it.
     #[test]
     fn abort_needs_a_second_q_in_a_row_once_something_is_annotated() {
         let mut app = App::open("t.md".into(), DOC, Format::Markdown);
@@ -1268,7 +1201,6 @@ mod tests {
         assert_eq!((feedback.as_str(), code), ("", 2));
         assert!(!out.exists(), "the snapshot survived the abort");
 
-        // Nothing saved yet is not an error.
         assert_eq!(finish(&app, Some(path), &End::Aborted).1, 2);
     }
 
@@ -1280,7 +1212,6 @@ mod tests {
         app
     }
 
-    /// Sweeps all 64 modifier combinations: `Esc` then `C-c` arrives as CONTROL|ALT, and the exit must survive it.
     #[test]
     fn the_emergency_exit_survives_every_modifier_in_every_mode() {
         for bits in 0..64u8 {
@@ -1305,7 +1236,6 @@ mod tests {
                 "peek overlay: C-c with {m:?} did not quit"
             );
 
-            // In Input mode C-c cancels rather than quits.
             let mut app = App::open("t.md".into(), DOC, Format::Markdown);
             handle_key(&mut app, key('c', KeyModifiers::NONE));
             assert_eq!(app.mode, Mode::Input(Target::Selection), "setup failed");
@@ -1350,7 +1280,6 @@ mod tests {
             }
         }
 
-        // …and the capitals, which only arrive with SHIFT set, still act.
         let mut app = App::open("t.md".into(), DOC, Format::Markdown);
         handle_key(&mut app, key('J', KeyModifiers::SHIFT));
         assert!(app.cursor.line > 1, "S-J stopped moving a block");
@@ -1364,7 +1293,6 @@ mod tests {
         );
     }
 
-    /// Only an unmodified character is typed, or SHIFT, which capitals carry: `Super-Z` must not insert a `Z`.
     #[test]
     fn input_mode_inserts_only_an_unmodified_character() {
         for bits in 0..64u8 {
@@ -1424,7 +1352,6 @@ mod tests {
         );
     }
 
-    /// `C-c` stays bound so the overlay is never a room with no door. The other CONTROL chords are not.
     #[test]
     fn the_peek_overlay_binds_no_ctrl_chord_but_the_exit() {
         for c in ['q', 'z'] {
@@ -1484,11 +1411,9 @@ mod tests {
     }
 
     const INPUT_TEXT: &str = "alpha beta gamma";
-    /// Byte 8, `alpha be|ta gamma`: inside a word, so a motion or kill in the wrong direction lands somewhere visibly different.
+    /// Byte 8 sits inside a word, so a motion or kill in the wrong direction lands visibly elsewhere.
     const INPUT_CURSOR: usize = 8;
 
-    /// Input mode, one comment already committed so the history is not empty,
-    /// `INPUT_TEXT` in the buffer and the cursor at `INPUT_CURSOR`.
     fn editing() -> App {
         let mut app = App::open("t.md".into(), DOC, Format::Markdown);
         handle_key(&mut app, key('c', KeyModifiers::NONE));
@@ -1506,11 +1431,6 @@ mod tests {
         app
     }
 
-    /// Every Input mode binding, checked against the buffer it should leave: a `C-k` wired to
-    /// `kill_to_start` would still pass a bare "does something" check.
-    ///
-    /// `C-n` and `Down` need a `C-p` first: with nothing being browsed they are no-ops, and a row
-    /// asserting "nothing happened" would pass whether or not they were bound.
     #[test]
     fn every_input_mode_binding_does_what_its_name_says() {
         let ctrl = KeyModifiers::CONTROL;
@@ -1518,7 +1438,6 @@ mod tests {
         let plain = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
         let chord = |c: char, m| key(c, m);
 
-        // name, keys, expected text, expected (row, col), expected mode
         let table = vec![
             (
                 "Enter",
@@ -1716,8 +1635,6 @@ mod tests {
             assert_eq!(app.mode, mode, "{name}: mode");
         }
 
-        // Enter, Esc and C-c all leave Normal mode over an empty buffer; what
-        // separates committing from cancelling is whether the comment survived.
         let mut app = editing();
         handle_key(&mut app, plain(KeyCode::Enter));
         assert_eq!(app.annotations.len(), 2, "Enter did not commit");
@@ -1772,14 +1689,12 @@ mod tests {
         handle_key(&mut app, key('!', KeyModifiers::NONE));
         assert_eq!(app.editor.text(), "older note!", "setup failed");
 
-        // Off to look at the history again. The edit is discarded — it never
-        // had a slot — but the draft is still in the one slot there is.
+        // Browsing history discards an edit to the recalled comment; the draft survives in its one slot.
         handle_key(&mut app, chord('p', ctrl));
         assert_eq!(app.editor.text(), "older note", "the edit was parked");
         handle_key(&mut app, chord('n', ctrl));
         assert_eq!(app.editor.text(), INPUT_TEXT, "draft lost");
 
-        // And it commits as itself, not as a copy of the history entry.
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.annotations.len(), 2);
         assert_eq!(app.annotations[1].text, INPUT_TEXT);
@@ -1800,8 +1715,6 @@ mod tests {
         assert_eq!(app.editor.row_col(), (0, 7));
         assert_eq!(app.editor.text(), "row one\nrow two\nrow three");
 
-        // From the first row, Up is the history — and Down comes back to the
-        // draft, whose rows it then walks as rows again.
         handle_key(&mut app, plain(KeyCode::Up));
         assert_eq!(app.editor.text(), "older note");
         handle_key(&mut app, plain(KeyCode::Down));
@@ -1858,7 +1771,6 @@ mod tests {
         assert_eq!(app.annotations.len(), 1, "the paste removed an annotation");
         assert!(matches!(app.exit, Exit::Running { .. }), "the paste quit");
 
-        // Enter is still the only commit, and the comment keeps its rows.
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.annotations.len(), 2);
         assert_eq!(app.annotations[1].text, "see:\nxx\nq");
@@ -1992,7 +1904,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The rename needs a new file in the directory, so a writable result in a directory that takes none must be refused up front.
     #[cfg(unix)]
     #[test]
     fn preflight_refuses_a_writable_file_in_a_directory_that_takes_no_new_one() {
@@ -2042,8 +1953,6 @@ mod tests {
         assert_eq!(v["annotations"][0]["text"], "x", "{v}");
         assert_eq!(v["decision"], "changes-requested");
 
-        // Only a change writes: a motion over an unchanged review does not
-        // bring back a file somebody else removed.
         std::fs::remove_file(&out).unwrap();
         press(&mut app, &mut save, plain(KeyCode::Char('k')));
         assert!(!out.exists(), "a key that changed nothing rewrote the file");
@@ -2084,9 +1993,6 @@ mod tests {
         Panic,
     }
 
-    /// A terminal that plays a script. Running off its end is an error, so a
-    /// loop that fails to stop shows up as `End::Failed("script ran out")`
-    /// rather than as a hung test.
     struct Fake<'a> {
         steps: std::collections::VecDeque<Step>,
         stop: &'a AtomicUsize,
@@ -2187,7 +2093,6 @@ mod tests {
         }
     }
 
-    /// A draw or read error still writes the review, and is not retried: a terminal that errors forever cannot keep the loop spinning.
     #[test]
     fn a_terminal_error_still_writes_the_review() {
         let mut steps = comment("keep me");
@@ -2237,8 +2142,6 @@ mod tests {
         let _ = run_loop(&mut app, &mut fake, &stop, &mut save);
         assert_eq!(fake.waits, 1, "a dead terminal was waited on again");
 
-        // A live one idles through every tick — and without redrawing: one
-        // draw up front, one per event, none per tick.
         let mut fake = Fake::new(&stop, comment("x"));
         fake.steps.extend((0..5).map(|_| Step::Idle));
         let _ = run_loop(&mut app, &mut fake, &stop, &mut save);
