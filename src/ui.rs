@@ -2,10 +2,8 @@
 //! expressed purely through highlighting, so there is no rendered->source
 //! mapping to get wrong.
 //!
-//! Selections can start and end mid-line, so each rendered line is cut into
-//! styled segments at the union of the selection and cursor boundaries. All
-//! cuts land on character boundaries — the columns coming out of comrak are
-//! byte offsets, and slicing a multi-byte character in half panics.
+//! Columns are byte offsets from comrak, so every cut must land on a character
+//! boundary: slicing a multi-byte character in half panics.
 
 use ratatui::buffer::CellWidth as _;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -19,7 +17,6 @@ use crate::app::{Anchor, App, Mode, Overlay};
 use crate::wrap::{cells_claimed, cells_drawn, row_end, row_start, wrap, Piece, Row};
 
 pub fn draw(f: &mut Frame, app: &mut App, scroll: &mut Anchor) {
-    // The comment box grows with the comment, up to a point.
     #[expect(
         clippy::cast_possible_truncation,
         reason = "clamp(1, 8) + 2 is 3..=10, which fits u16. `expect` rather than \
@@ -55,20 +52,11 @@ pub fn draw(f: &mut Frame, app: &mut App, scroll: &mut Anchor) {
     crate::help::draw(f, area, app);
 }
 
-/// Terminals shorter than this get no annotations pane at all.
 const ANNOTATIONS_MIN_SCREEN: u16 = 12;
 
-/// Rows the annotations pane takes, borders included: one content row per
-/// annotation up to four, one for the "no annotations yet" hint, and none at
-/// all on a terminal under `ANNOTATIONS_MIN_SCREEN` rows.
-///
-/// It was a fixed six. On a ten-row terminal that left the source pane —
-/// the thing being reviewed — one content row, while the pane under it spent
-/// four rows on a single hint line and three blanks. Four rows is still the
-/// cap, so a long list keeps its `annotations 5-8/8` window and count; what
-/// changed is that a short list stops reserving rows it has nothing to put in,
-/// and a screen too short for both gives up the list, which `]`/`[` and the
-/// gutter dots still reach, rather than the source.
+/// Rows the annotations pane takes, borders included. Four content rows at most;
+/// `annotation_window` scrolls the rest. Below `ANNOTATIONS_MIN_SCREEN` the list is
+/// dropped before the source is cut.
 fn annotations_height(n: usize, screen_h: u16) -> u16 {
     if screen_h < ANNOTATIONS_MIN_SCREEN {
         return 0;
@@ -76,7 +64,6 @@ fn annotations_height(n: usize, screen_h: u16) -> u16 {
     u16::try_from(n.clamp(1, 4)).unwrap_or(4) + 2
 }
 
-/// Colours for the markdown syntax tags produced by `highlight`.
 fn syntax_style(tag: &str) -> Style {
     let s = Style::default();
     match tag {
@@ -104,8 +91,8 @@ fn syntax_style(tag: &str) -> Style {
     }
 }
 
-/// Cut `text` into styled segments. Later marks win over earlier ones, and
-/// every cut is forced onto a character boundary.
+/// Cut `text` into styled segments. Later marks win. A cut off a character boundary
+/// is dropped rather than split, so a mark ending mid-character widens its neighbour.
 fn segments(text: &str, marks: &[(usize, usize, Style)], base: Style) -> Vec<Span<'static>> {
     if text.is_empty() {
         return Vec::new();
@@ -135,26 +122,16 @@ fn segments(text: &str, marks: &[(usize, usize, Style)], base: Style) -> Vec<Spa
     out
 }
 
-/// Line-number field floor. The gutter is this plus two cells: the annotation
-/// dot and the selection bar.
 const LINENO_MIN: usize = 4;
+/// Cells beside the line number: the annotation dot and the selection bar.
+const GUTTER_MARKS: usize = 2;
 
-/// Cells the terminal will draw `row` in.
-///
-/// Deliberately not `Line::width()`, which is the sum of `Span::width()` and so
-/// is `cells_claimed` — the measure that decides how big an *area* is. A row
-/// gets no say in the size of the body pane; it is laid into it by
-/// `LineTruncator`, which advances by `cell_width` a grapheme at a time. Summing
-/// per span is the same arithmetic the truncator does, and it stays the same
-/// number when a cursor or selection mark splits a cluster into two spans: the
-/// column `cell_width` adds is charged per halfwidth sound mark, not per pair.
+/// Cells the terminal draws `row` in. Not `Line::width()`: that measures in `cells_claimed`, which disagrees with ratatui on halfwidth katakana dakuten. Summed per span, so a mark splitting a cluster does not change the number.
 fn row_cells_drawn(row: &Line) -> usize {
     row.spans.iter().map(|s| cells_drawn(&s.content)).sum()
 }
 
-/// Byte index of the cursor within `text`, floored onto a character boundary.
-/// `App::snap` normally guarantees this, but tests assign `cursor` directly and
-/// slicing mid-character panics.
+/// Byte index of the cursor within `text`, floored onto a character boundary. `App::snap` normally guarantees this; tests set `cursor` directly, and slicing mid-character panics.
 fn cursor_byte(app: &App, text: &str) -> usize {
     let mut i = app.cursor.col.saturating_sub(1).min(text.len());
     while i > 0 && !text.is_char_boundary(i) {
@@ -163,10 +140,7 @@ fn cursor_byte(app: &App, text: &str) -> usize {
     i
 }
 
-/// The style of the byte at `byte`, by the same later-wins rule `segments`
-/// uses. Alignment padding is in no file and so has no style of its own; it
-/// takes the one from the byte it was inserted after, which is what keeps a
-/// selected cell one continuous block instead of stitching at every column.
+/// The style of the byte at `byte`, by the same later-wins rule `segments` uses. Alignment padding is in no file, so it borrows the style of the byte it was inserted after; otherwise a selected cell stitches at every column.
 fn style_at(marks: &[(usize, usize, Style)], byte: usize) -> Style {
     marks
         .iter()
@@ -175,36 +149,7 @@ fn style_at(marks: &[(usize, usize, Style)], byte: usize) -> Style {
         .map_or_else(Style::default, |&(_, _, st)| st)
 }
 
-/// The nearest byte the rows actually render, at or before `b`, falling forward
-/// when nothing precedes it — **except when the rows render nothing at all**,
-/// where it returns `b` unchanged and the promise in that first sentence is not
-/// kept. See the last paragraph: that case is covered elsewhere, not here.
-///
-/// Rows are windows into the line but not a cover of it: `wrap_line` leaves the
-/// space it broke at, and any trailing run of spaces, outside every row so they
-/// overhang the edge instead of taking a row of their own. A mark on one of
-/// those bytes clips against every piece and survives on none. For syntax that
-/// is invisible and harmless — the byte is a space. For the cursor it means no
-/// cell on the screen carries the cursor style at all, and neither overflow
-/// safety net fires, because the row is neither empty nor over-width.
-///
-/// **The empty line is the hole in that, and so is the all-space line in pretty
-/// mode.** Both come back as one row whose only piece is the zero-width
-/// `Src(0, 0)`: an empty line has nothing to render, and pretty mode's wrapper
-/// leaves `"   "` entirely outside its rows, the same way it leaves any other
-/// trailing run of spaces. (Raw mode gives `Src(0, 3)` for that line, so only
-/// the empty case is a hole there.) Nothing then contains `b`, but `e <= b`
-/// *does* match — `0 <= 0` — so the middle branch takes `end = 0`, steps back to
-/// **byte 0**, and returns a byte no row renders. So does the fall-forward, and
-/// so would `unwrap_or(b)`: every route out is uncovered, and the first line of
-/// this doc is a promise this function cannot keep here.
-///
-/// A caller reading only this function would conclude the cursor vanishes on
-/// every blank line. It does not, and the reason is not in this function: it is
-/// the `spans.is_empty() && on_cursor_line` net in `draw_source`, ~200 lines
-/// down, which paints one cursor cell whenever a row produced no spans at all.
-/// That net is the entire guarantee for blank lines — narrow it or move it and
-/// the cursor disappears on every one of them, with nothing here to say so.
+/// The nearest rendered byte at or before `b`, falling forward when none precedes it. Not total: a blank line draws no byte, so the `spans.is_empty() && on_cursor_line` fallback in `draw_source` is the only thing showing its cursor.
 fn snap_to_rendered(rows: &[Row], text: &str, b: usize) -> usize {
     let srcs = || {
         rows.iter().flat_map(|r| r.iter()).filter_map(|p| match *p {
@@ -216,8 +161,7 @@ fn snap_to_rendered(rows: &[Row], text: &str, b: usize) -> usize {
         return b;
     }
     if let Some(end) = srcs().filter(|&(_, e)| e <= b).map(|(_, e)| e).max() {
-        // `end` is one past the last rendered byte; step back onto its character
-        // so the cursor shows on the last thing the row draws.
+        // `end` is one past the last rendered byte; step back onto its character so the cursor shows on the last thing drawn.
         let mut i = end.saturating_sub(1);
         while i > 0 && !text.is_char_boundary(i) {
             i -= 1;
@@ -231,16 +175,12 @@ fn snap_to_rendered(rows: &[Row], text: &str, b: usize) -> usize {
         .unwrap_or(b)
 }
 
-/// How a control or bidi character's placeholder is drawn. See
-/// `wrap::placeholder`.
 fn placeholder_style() -> Style {
     Style::default()
         .fg(Color::DarkGray)
         .add_modifier(Modifier::REVERSED)
 }
 
-/// Syntax first, then selection, then the cursor: later marks win, so
-/// highlighting never hides where you are or what you have chosen.
 fn line_marks(
     app: &App,
     lineno: usize,
@@ -260,9 +200,7 @@ fn line_marks(
         })
         .unwrap_or_default();
 
-    // A placeholder is not what the file says, so it must not read as if it
-    // were: dimmed and reversed, a tile rather than a character. Before the
-    // selection and the cursor, which still win over it.
+    // Drawn as a tile, not a character, so it cannot pass for file text.
     let raw = app.line_text(lineno);
     marks.extend(
         raw.char_indices()
@@ -274,11 +212,8 @@ fn line_marks(
     }
     if lineno == app.cursor.line {
         let c0 = snap_to_rendered(rows, text, cursor_byte(app, text));
-        // One grapheme cluster, not one char — the rule `draw_input` already
-        // follows for the comment caret. A span is segmented on its own, so a
-        // cursor mark ending after `✔` hands ratatui `✔` and `\u{FE0F}…` as two
-        // clusters: the check mark draws one cell narrow and the selector
-        // attaches to nothing.
+        // One grapheme, not one char: a mark ending inside a cluster (`✔` + VS16) would split
+        // it, and the glyph would draw one cell narrow.
         let c1 = text[c0..]
             .graphemes(true)
             .next()
@@ -306,28 +241,20 @@ fn draw_source(f: &mut Frame, area: Rect, app: &mut App, scroll: &mut Anchor) {
         .title(source_title(app, area.width));
     let inner = block.inner(area);
 
-    // The gutter is its own column. Nothing that happens to the body — running
-    // off the edge, or one day scrolling sideways — can push the line number,
-    // the annotation dot or the selection bar off the screen with it.
+    // Its own column, so nothing that happens to the body can push the gutter off screen.
     let lineno_w = app.doc().lines.len().to_string().len().max(LINENO_MIN);
-    let gutter_w = u16::try_from(lineno_w + 2)
+    let gutter_w = u16::try_from(lineno_w + GUTTER_MARKS)
         .unwrap_or(6)
         .min(inner.width.saturating_sub(1));
     let cols = Layout::horizontal([Constraint::Length(gutter_w), Constraint::Min(0)]).split(inner);
     let (gutter_area, body_area) = (cols[0], cols[1]);
     let body_w = usize::from(body_area.width);
 
-    // Published before anything reads row space: `line_rows` wraps to this, so
-    // the anchor, the cursor row and the paging step are all computed against
-    // the width actually on screen this frame.
+    // Published before anything reads row space: row wrapping and the anchor and cursor paging are computed against this width.
     app.geometry.body_width = std::num::NonZeroUsize::new(body_w);
     keep_cursor_visible(app, scroll, viewport);
 
-    // Rendered here rather than at the top of the function: the bottom border
-    // carries a readout of where the viewport is, and neither the width the
-    // rows were measured at nor the anchor it reports is settled until the two
-    // lines above have run. Borders and body do not overlap, so the order the
-    // two are painted in is free.
+    // Must follow the two calls above: the readout reports the anchor and width they settle.
     f.render_widget(
         scroll_readout(app, *scroll, viewport, area.width, block),
         area,
@@ -335,20 +262,13 @@ fn draw_source(f: &mut Frame, area: Rect, app: &mut App, scroll: &mut Anchor) {
 
     let mut gutter: Vec<Line> = Vec::with_capacity(viewport);
     let mut body: Vec<Line> = Vec::with_capacity(viewport);
-    // Rows whose line runs past the right edge, and the colour to say so in.
     // Always empty while wrapping: nothing runs past the edge.
     let mut overflow: Vec<(usize, Style)> = Vec::new();
 
     let mut lineno = scroll.line;
     let mut idx = 0usize;
     while idx < viewport && lineno <= app.doc().lines.len() {
-        // One space per tab, not a tab stop. ratatui drops control characters
-        // outright, so a tab used to vanish and shift every column after it left
-        // by one. A single space is one byte for one cell, which keeps the byte
-        // column the screen shows identical to the byte column that goes in the
-        // JSON — worth more here than visually correct indentation. Every other
-        // control character gets a placeholder of its own byte length for the
-        // same reason; see `wrap::placeholder`.
+        // One space per tab: ratatui drops control characters, and a tab stop would shift later columns. Other control characters get a placeholder of the same byte length (`wrap::placeholder`).
         let text = app.display_line(lineno);
         let on_cursor_line = lineno == app.cursor.line;
         let in_current = current.is_some_and(|c| app.doc().blocks[c].contains_line(lineno));
@@ -367,9 +287,7 @@ fn draw_source(f: &mut Frame, area: Rect, app: &mut App, scroll: &mut Anchor) {
             if idx == viewport {
                 break;
             }
-            // The number and the dot mark the line, so they go on its first row
-            // only — repeated, they would read as separate lines. The selection
-            // bar marks every row: the line is still selected halfway down it.
+            // The number and dot go on the first row only, or they read as separate lines. The selection bar marks every row.
             let head = k == 0;
             gutter.push(Line::from(vec![
                 Span::styled(
@@ -384,20 +302,8 @@ fn draw_source(f: &mut Frame, area: Rect, app: &mut App, scroll: &mut Anchor) {
                         Color::DarkGray
                     }),
                 ),
-                // The dot used to trail the text, which made it the first thing
-                // truncated — an annotation you could not see you had made.
-                //
-                // One cell, three states — not three columns. They are mutually
-                // exclusive by construction: `open_question_on` and
-                // `open_step_on` both go false the moment the line carries an
-                // annotation, and a step defers to a question on its own line.
-                // So this cell decodes a state, it does not resolve a collision
-                // — the track is where marks collide, and there the ranking runs
-                // the other way. The fringe is a worklist that drains: `▸` and
-                // `?` both become `●`. All three glyphs are single-width, which
-                // the fixed two-cell layout depends on. Head row only, for the
-                // same reason the number is: repeated down a wrapped line it
-                // would read as several questions.
+                // Not trailing the text: a truncated line would hide the dot.
+                // One cell, three exclusive states: a step yields to a question on its line, and both are false on an annotated line. Single-width glyphs, as the two-cell gutter needs.
                 Span::styled(
                     if head { glyph } else { " " },
                     Style::default()
@@ -423,17 +329,12 @@ fn draw_source(f: &mut Frame, area: Rect, app: &mut App, scroll: &mut Anchor) {
             } else {
                 vec![Span::raw(pad.clone())]
             };
-            // Alignment padding is the only thing here that is not in the file,
-            // and it is inserted between bytes rather than over them — so the
-            // source pieces are still windows into the line and marks still
-            // rebase by clipping.
+            // Padding is the only thing not in the file. It sits between bytes, so source
+            // pieces stay byte windows and marks rebase by clipping.
             for piece in pieces {
                 match *piece {
                     Piece::Src(s, e) => {
-                        // Marks are byte ranges into the whole line; a piece is
-                        // a byte window into it. Clip to the window, then shift
-                        // into it — the partition property is what makes this
-                        // exact.
+                        // Marks are byte ranges into the whole line: clip to the piece's window, then shift into it. The partition property makes this exact.
                         let row_marks: Vec<(usize, usize, Style)> = marks
                             .iter()
                             .filter(|&&(a, b, _)| b > s && a < e)
@@ -451,22 +352,8 @@ fn draw_source(f: &mut Frame, area: Rect, app: &mut App, scroll: &mut Anchor) {
                 spans.push(Span::styled(" ", cur_style));
             }
             let row = Line::from(spans);
-            // `row_cells_drawn`, not `Line::width()`: both of the decisions
-            // below are about what the pane will hold, and the pane is cut by
-            // `LineTruncator`, which advances by `cell_width`. `Line::width()`
-            // is `cells_claimed` — see the rule in `wrap`'s module doc.
             if row_cells_drawn(&row) > body_w {
-                // A cursor past the edge leaves no cursor cell on screen at all.
-                // The marker takes the cursor's colour in that case, so the screen
-                // still says where you are — `w`/`b`, `0` and `z` get you back to it.
-                //
-                // "Past the edge" is where the cursor's cluster *ends*, measured
-                // from the start of this row. ratatui drops a cluster that does
-                // not fit whole, so a wide character straddling the last column
-                // is as gone as one beyond it — and in pretty mode the only row
-                // that can overflow is one wide character in a pane narrower
-                // than it, where the cursor starts at column 0 and was never
-                // counted as past anything.
+                // Off the edge the cursor cell is gone, so the marker takes the cursor's colour. "Past the edge" means the cluster ends past it: ratatui drops a cluster that does not fit whole.
                 let hidden = on_cursor_line && {
                     let (s, e) = (row_start(pieces), row_end(pieces));
                     let c0 = cursor_byte(app, &text);
@@ -489,12 +376,7 @@ fn draw_source(f: &mut Frame, area: Rect, app: &mut App, scroll: &mut Anchor) {
     f.render_widget(Paragraph::new(gutter), gutter_area);
     f.render_widget(Paragraph::new(body), body_area);
 
-    // Overlaid afterwards: the marker replaces whatever the truncated line left
-    // in the last cell, which is precisely the character it is warning about.
-    //
-    // Not while the peek overlay is up. The overlay is inset, so the markers
-    // land beside it in the sliver of source still showing — a `›` with no line
-    // attached to it, which is the exact ambiguity the marker exists to remove.
+    // Drawn last: it replaces the character the truncated line left in the last cell. Not under the peek overlay, where a bare `›` would read as a line.
     if body_w > 0 && !matches!(app.overlay, Overlay::Peek { .. }) {
         let x = body_area.right() - 1;
         for (idx, style) in overflow {
@@ -502,32 +384,8 @@ fn draw_source(f: &mut Frame, area: Rect, app: &mut App, scroll: &mut Anchor) {
             let y = body_area.y + dy;
             if y < body_area.bottom() {
                 let buf = f.buffer_mut();
-                // A double-width grapheme covering the last two body columns
-                // lives at `x - 1`, with `x` as its continuation cell. Writing
-                // the marker into `x` alone leaves a wide cell followed by a
-                // non-blank one — the state ratatui documents as ill-formed —
-                // and `Buffer::diff` skips whatever follows a wide symbol, so
-                // the marker would reach the front buffer and never the
-                // terminal. Blank the lead cell and both survive.
-                //
-                // It is `Cell::cell_width` that has to answer "is this wide?",
-                // because that is the function `Buffer::diff` itself asks. It
-                // is not `wrap::cells_claimed`: `cells_claimed` is plain `unicode-width`, while
-                // `cell_width` adds one column per halfwidth katakana dakuten
-                // (U+FF9E/U+FF9F), which `unicode-width` calls zero-width and
-                // terminals draw as a column of its own. `cells_claimed("ｶﾞ")` is 1 and
-                // `"ｶﾞ".cell_width()` is 2, so the old guard left every such
-                // line unblanked and the marker was dropped by `diff`. Asking
-                // the `Cell` rather than its symbol also honours a
-                // `CellDiffOption::ForcedWidth`, which is what `diff` skips by
-                // when one is set.
-                //
-                // Note what the blanking costs: the character it replaces
-                // *fitted*. Two columns cannot hold a two-cell glyph and a
-                // one-cell marker both, so raw mode's promise that every body
-                // cell is a byte of the file gives way here to saying that the
-                // line continues. Moving the marker to `x - 1` instead would
-                // destroy the same character and pull the marker off the edge.
+                // A double-width grapheme over the last two columns leaves a wide cell at x-1 with its continuation at x. A marker written into x alone is skipped by `Buffer::diff`, so blank the lead cell instead. Measure with `Cell::cell_width`: `cells_claimed` disagrees on halfwidth katakana dakuten.
+                // The cost: the replaced character no longer fits, and the line still says it continues.
                 if x > body_area.x && buf[(x - 1, y)].cell_width() > 1 {
                     buf[(x - 1, y)].set_symbol(" ");
                 }
@@ -539,25 +397,7 @@ fn draw_source(f: &mut Frame, area: Rect, app: &mut App, scroll: &mut Anchor) {
     draw_scrollbar(f, area, app, *scroll);
 }
 
-/// `block` with the viewport's position added to its bottom border, where there
-/// is a document to have a position in and room on the border to say it.
-///
-/// `{first}-{last}/{total}` is the format the peek overlay already uses for the
-/// same question, so the app answers "what part of this am I looking at" the
-/// same way twice. Labelled `rows`, and the label is not decoration: the top
-/// border says `5959 lines`, which in pretty mode is a different number
-/// entirely — 9,084 on the corpus file — and two unlabelled totals on one
-/// border is a puzzle rather than a readout. It is also the number the
-/// scrollbar is drawn from, so the two agree by construction.
-///
-/// This is what the bar cannot say. A track cell is hundreds of rows, so the
-/// thumb touches the bottom for the whole last screenful; only the readout
-/// distinguishes "nearly at the end" from "at the end".
-///
-/// Nothing when the document fits — the same rule the bar follows, for the same
-/// reason — and nothing when the border is too short to hold it, measured with
-/// `cells_claimed` because a title's `Rect` is sized by `Line::width()`. See
-/// the rule in `wrap`'s module doc.
+/// The viewport's position, on the bottom border when the document overflows. Labelled `rows`: with wrapping, line and row counts differ.
 fn scroll_readout<'a>(
     app: &mut App,
     scroll: Anchor,
@@ -580,19 +420,9 @@ fn scroll_readout<'a>(
     block.title_bottom(Line::styled(text, Style::default().fg(Color::DarkGray)).right_aligned())
 }
 
-/// Which cell of a `h`-cell track the document's row `row` falls in.
+/// Which cell of a `h`-cell track row `row` falls in. The one mapping the thumb and anything else on the track go through, so they cannot disagree. Rounds down: cell `c` holds rows `[c * total / h, (c + 1) * total / h)`.
 ///
-/// The one mapping the thumb and — later — anything else painted on the track
-/// go through, so two things about the same row can never disagree about which
-/// cell they belong on. Rounds down, so cell `c` holds the rows
-/// `[c * total / h, (c + 1) * total / h)`.
-///
-/// The last row maps to the last cell, so a thumb that reaches the bottom of
-/// the track means the last row of the document is on screen. The converse is
-/// not exact and cannot be: a cell is `total / h` rows tall, so the thumb also
-/// touches bottom for the screenful before the end. A bar cannot distinguish
-/// "nearly there" from "there" inside one cell — the readout beside it can,
-/// which is what the readout is for.
+/// The last row maps to the last cell, but not conversely: a cell spans many rows, so a thumb at the bottom also covers the screenful before the end. The readout beside the bar tells them apart.
 fn track_cell(row: usize, total: usize, h: usize) -> usize {
     debug_assert!(h > 0 && total > 0, "empty track or empty document");
     row.saturating_mul(h)
@@ -603,22 +433,7 @@ fn track_cell(row: usize, total: usize, h: usize) -> usize {
 
 /// The source pane's right border, doubling as a scrollbar.
 ///
-/// The border column is free: the gutter and the body are laid inside
-/// `block.inner(area)`, and the overflow markers stop one column short of it at
-/// `body_area.right() - 1`. The track is therefore the border itself — the
-/// `│` the block already drew — with a thumb painted over the rows in view.
-///
-/// **Rows, not lines.** Wrapping is on by default and 16% of the lines in the
-/// corpus wrap; one of them takes 2,476 rows. A bar measured in lines does not
-/// move at all while you scroll through that line — reintroducing, on the
-/// vertical axis, exactly the "is this scrolled or is it not" ambiguity the
-/// overflow marker exists to remove. `App::total_rows` and `App::row_of` are
-/// what make the honest version affordable; see `RowIndex`.
-///
-/// Nothing at all when the document fits: a full-height thumb says "there is a
-/// scrollbar and it is not doing anything", which is one more thing on screen
-/// than the pane needs. The peek overlay is inset two columns and never reaches
-/// this one, so the bar stays up underneath it and keeps meaning what it says.
+/// **Rows, not lines**: a line-measured bar stays still while scrolling through one tall wrapped line. See `RowIndex`.
 fn draw_scrollbar(f: &mut Frame, area: Rect, app: &mut App, scroll: Anchor) {
     let h = usize::from(area.height.saturating_sub(2));
     if h == 0 || area.width == 0 {
@@ -639,17 +454,8 @@ fn draw_scrollbar(f: &mut Frame, area: Rect, app: &mut App, scroll: Anchor) {
     let thumb = Style::default().fg(Color::DarkGray);
     let buf = f.buffer_mut();
     for (cell, mark) in marks.iter().enumerate() {
-        // A cell can have to say two things at once, and layering them is the
-        // only answer that keeps both. Painting the mark *over* the thumb loses
-        // the position outright whenever they meet — and on a large file they
-        // meet constantly, because the thumb is one cell and you are standing
-        // on the mark you have just made. Painting the thumb over the mark
-        // loses the mark, which is worse: a one-cell thumb covers `total / h`
-        // rows, 400-odd on the corpus file, of which the pane shows twenty.
-        //
-        // So the glyph says what is there and the background says whether it is
-        // on screen, the same layering `line_marks` does one pane over, in the
-        // same grey the selection uses for "this is the part you mean".
+        // The glyph says what is there, the background whether it is on screen: painting the
+        // mark over the thumb loses the position, and the thumb over the mark loses the mark.
         let in_thumb = (first..=last).contains(&cell);
         let (symbol, style) = match *mark {
             Some(kind) => {
@@ -673,31 +479,7 @@ fn draw_scrollbar(f: &mut Frame, area: Rect, app: &mut App, scroll: Anchor) {
     }
 }
 
-/// What each track cell has a mark for, if anything.
-///
-/// The same set `[`/`]` walks, in the same glyphs and colours the gutter uses
-/// for it — and literally the same table, [`mark_glyph`], because a track that
-/// paints its own idea of a mark sends you looking for a stop the gutter never
-/// shows. A magenta `●` where you have annotated, a cyan `?` where the document
-/// asks something you have not answered, a green `▸` at a step of a numbered
-/// plan you have not commented on. The gutter says that about the twenty lines
-/// on screen; the track says it about the whole file, which turns the fringe
-/// from a worklist you discover by pressing `]` into one whose shape you can see
-/// before you start.
-///
-/// A cell is many rows, so marks collide, and here **outstanding work wins**:
-/// question over step over annotation. The dot is work already done and the
-/// other two are work outstanding, and a track that hides the outstanding ones
-/// behind the finished one is a worklist that looks shorter than it is. Note
-/// that this is the reverse of the gutter’s ordering, which is not a
-/// disagreement: the gutter decodes one line’s single state, this picks
-/// between several lines’ marks that landed in one cell.
-/// Glyph and colour for a mark kind — the one table the gutter and the track
-/// both read.
-///
-/// Defaulted rather than matched exhaustively on purpose: a fourth kind of mark
-/// arrives on screen as a dot to be explained, never as a blank cell that reads
-/// as a broken ring.
+/// Defaulted rather than matched exhaustively: an unknown kind draws as a dot, not a blank.
 fn mark_glyph(kind: &str) -> (&'static str, Color) {
     match kind {
         "question" => ("?", Color::Cyan),
@@ -706,7 +488,6 @@ fn mark_glyph(kind: &str) -> (&'static str, Color) {
     }
 }
 
-/// Which of a line’s three mutually exclusive mark states holds, if any.
 const fn gutter_kind(annotated: bool, question: bool, step: bool) -> Option<&'static str> {
     if annotated {
         Some("annotation")
@@ -730,6 +511,7 @@ fn rank(kind: &str) -> u8 {
     }
 }
 
+/// Marks per track cell. A cell covers many rows, so marks collide and outstanding work wins (see `rank`). Unlike the gutter, which decodes one line's state, this picks between several lines' marks.
 fn track_marks(app: &mut App, total: usize, h: usize) -> Vec<Option<&'static str>> {
     let mut out = vec![None; h];
     for (pos, kind) in app.mark_positions() {
@@ -748,14 +530,8 @@ fn track_marks(app: &mut App, total: usize, h: usize) -> Vec<Option<&'static str
     out
 }
 
-/// The selection readout goes first: it is the only field that changes on every
-/// keypress, and a long path used to push it off the end of the border
-/// entirely. The path is last and shortened to whatever is left, because a
-/// truncated path is still recognisable and a missing selection is not.
-///
-/// The title's slot is `width - 2`, the run of top border between the two
-/// corners — never `width`. What the path may spend is that slot less the fixed
-/// prefix and less the trailing pad space, which is the `+ 3` below.
+/// The path goes last and is shortened to fit: a cut path is still recognisable, a lost
+/// selection readout is not.
 fn source_title(app: &App, width: u16) -> String {
     let sel = match app.selection() {
         Some(s) if s.start.line == s.end.line => format!(
@@ -784,8 +560,6 @@ fn source_title(app: &App, width: u16) -> String {
     format!("{rest}{} ", shorten_path(&app.display_name(), budget))
 }
 
-/// `1 annotation`, `2 annotations`, `0 annotations`. Every noun the title
-/// counts takes a plain `s`.
 fn counted(n: usize, noun: &str) -> String {
     if n == 1 {
         format!("1 {noun}")
@@ -794,44 +568,12 @@ fn counted(n: usize, noun: &str) -> String {
     }
 }
 
-/// Keep the tail of an over-long path — the file name is what identifies it,
-/// the directory prefix is what makes it too long.
-///
-/// `max` is terminal cells, so the path is measured in cells too. Counting
-/// characters under-counts a wide-character path by one per wide character, and
-/// the title then overran the border and was truncated by ratatui from the
-/// *right* — cutting away the file name this function exists to keep, with no
-/// ellipsis to say it had happened.
-///
-/// The cut walks **grapheme clusters** and measures the retained tail **whole**,
-/// with the same `cells_claimed` the caller applies to the finished title. Neither half
-/// of that is decoration:
-///
-/// - `cells_claimed` reads sequences, so a per-character sum is a different number.
-///   `"✔\u{FE0F}"` and `"1\u{FE0F}\u{20E3}"` are two cells each as a string and
-///   one summed per char; `"👩‍👩‍👧‍👦"` is two as a string and eight summed. The
-///   under-counting kind is the same overrun this function exists to prevent,
-///   reached through VS16 instead of through East-Asian-Wide.
-/// - a `char` boundary inside a cluster is not a place to cut. Splitting
-///   `"日\u{301}ab"` after `日` leaves the combining acute to attach to the
-///   ellipsis that gets prepended, so the cut mark comes out as `…́`.
-///
-/// `cells_claimed`, not `str::cell_width`, because a block title is measured twice and
-/// the *outer* of the two is `cells_claimed`. `Block::render_left_titles` sizes the
-/// title's `Rect` at `Line::width()` — plain `unicode-width`, the same function
-/// `cells_claimed` is — and only inside that rect does the span loop advance by
-/// `cell_width`. So `cells_claimed` is what decides whether the whole title gets a rect
-/// to live in, and being stricter than it buys nothing: the one string where
-/// the two disagree, halfwidth katakana plus dakuten, is clipped by ratatui
-/// whatever budget it is given, because the rect it is handed is derived from
-/// the title itself and is a column short per pair.
+/// Keep the tail of an over-long path: the file name identifies it. `max` is in terminal cells, not chars, which under-counts wide ones. The cut walks grapheme clusters, so no combining mark is stranded.
 fn shorten_path(path: &str, max: usize) -> String {
     if cells_claimed(path) <= max {
         return path.to_string();
     }
-    // One column goes to the ellipsis that marks the cut. With no column at all
-    // there is nothing to say: an ellipsis at `max == 0` is one cell more than
-    // the slot holds, and what it would cost is the title's trailing pad space.
+    // At `max == 0` an ellipsis would cost one cell more than the slot holds.
     if max == 0 {
         return String::new();
     }
@@ -849,19 +591,13 @@ fn shorten_path(path: &str, max: usize) -> String {
     format!("…{}", &path[start..])
 }
 
-/// Scroll so the cursor's *row* is on screen. Every path is O(viewport): the
-/// anchor is walked, never indexed, so no part of this is proportional to the
-/// document or to the height of the line the cursor happens to be on.
+/// Scroll so the cursor's *row* is on screen. O(viewport): the anchor is walked, never indexed.
 fn keep_cursor_visible(app: &App, scroll: &mut Anchor, viewport: usize) {
     if viewport == 0 {
         return;
     }
-    // The anchor was produced at last frame's width, and a row index means
-    // nothing at another one. Widen the pane and a line that took 80 rows takes
-    // eight, but an anchor on its row 74 survived: the loop below walks from it
-    // and never meets the cursor, the body skipped the line entirely, and the
-    // readout said `rows 75-58/58`. The line is still the right place to be, so
-    // keep it and clamp the row onto what the line has now.
+    // The anchor was made at last frame's width. Clamp its row to the line's current row count,
+    // or the walk below never meets the cursor.
     scroll.row = scroll.row.min(app.row_count(scroll.line) - 1);
     let cur = Anchor {
         line: app.cursor.line,
@@ -869,15 +605,13 @@ fn keep_cursor_visible(app: &App, scroll: &mut Anchor, viewport: usize) {
     };
 
     if (cur.line, cur.row) < (scroll.line, scroll.row) {
-        // Above the fold: the cursor's row becomes the top row.
         *scroll = cur;
     } else if cur.line >= scroll.line + viewport {
         // Far below. Counting rows down from the old anchor could be a million
         // of them after `G`; walking back up from the cursor is bounded.
         *scroll = app.walk_rows(cur, viewport - 1, false);
     } else {
-        // Near enough to count, but a single tall line between the two can
-        // still be thousands of rows — so stop counting once it cannot matter.
+        // Counted only up to viewport rows, so a tall line between the two is not walked.
         let mut n = 0usize;
         let mut a = *scroll;
         while a != cur && n <= viewport {
@@ -892,8 +626,6 @@ fn keep_cursor_visible(app: &App, scroll: &mut Anchor, viewport: usize) {
         }
     }
 
-    // No blank rows under the last line: the top can go no further than a
-    // viewport short of the document's final row.
     let end = app.line_count();
     let last = Anchor {
         line: end,
@@ -905,30 +637,14 @@ fn keep_cursor_visible(app: &App, scroll: &mut Anchor, viewport: usize) {
     }
 }
 
-/// The comment editor's first-row prompt. Continuation rows draw two spaces, so
-/// two cells is what every row of the box spends before its text either way.
+/// Continuation rows indent by the same two cells.
 const PROMPT: &str = "> ";
 
-/// The horizontal scroll that leaves the caret grapheme wholly on screen.
-///
-/// `prompt` and `before` are everything the row draws to the left of the caret;
-/// `caret` is the grapheme under it, empty when the caret sits past the end of
-/// the line and a space is drawn instead. Two properties of ratatui's
-/// `LineTruncator` decide the answer, and neither of them is about the caret's
-/// left cell:
-///
-/// - a grapheme that does not fit whole is not half-drawn. The truncator
-///   `break`s out of the line, so a two-cell caret placed in the last column is
-///   not clipped to one column — it is dropped, along with everything after it.
-///   The caret's *right* cell has to be inside the pane too.
-/// - `trim_offset` skips whole graphemes, so an offset landing inside a wide one
-///   is rounded **down** and the row is drawn one cell to the right of where it
-///   was asked for. Rounding **up** to an offset the truncator can reach is what
-///   keeps the arithmetic here and the arithmetic on screen the same one.
-///
-/// Widths come from `str::cell_width`, not `wrap::cells_claimed`, for the reason
-/// `cac34c1` gives: they disagree by one column per halfwidth katakana dakuten,
-/// and only the former is what ratatui lays the row out with.
+/// The horizontal scroll that keeps the caret grapheme wholly on screen. Two ratatui
+/// behaviours shape it: a grapheme that does not fit whole is dropped, not clipped, so the
+/// caret's right cell must be inside the pane; and `trim_offset` rounds a scroll inside a
+/// wide grapheme down, so the scroll is rounded up to a reachable stop. Widths are
+/// `str::cell_width`, which is what ratatui lays out with, not `wrap::cells_claimed`.
 fn caret_hscroll(prompt: &str, before: &str, caret: &str, inner_w: u16) -> u16 {
     // Each cumulative grapheme width is an offset `trim_offset` can land on
     // exactly, and nothing between two of them is.
@@ -962,15 +678,7 @@ fn draw_input(f: &mut Frame, area: Rect, app: &App) {
     let caret = Style::default().bg(Color::Yellow).fg(Color::Black);
     let (crow, ccol) = app.editor.row_col();
 
-    // `Editor::rows` splits on `\n` only, so a comment typed without `C-j` is
-    // always exactly one row however long it grows. With no wrap and no scroll
-    // the paragraph was simply clipped at the border, and the caret — a styled
-    // cell like any other — was clipped with it: everything typed past the edge
-    // happened blind, with nothing on screen to say where the insertion point
-    // was. The source view has a marker for exactly this; the comment box had
-    // nothing. Scrolling rather than wrapping because the box's height is
-    // computed from `rows().len()`, so a wrapped line would overflow it
-    // vertically and be clipped again, one axis over.
+    // `Editor::rows` splits on `\n` only, so an unbroken comment is one row however long. It scrolls rather than wraps: the box height comes from `rows().len()`, so a wrapped line would be clipped again.
     let inner_w = area.width.saturating_sub(2);
     let all_rows = app.editor.rows();
     let cur = all_rows.get(crow).copied().unwrap_or("");
@@ -982,13 +690,8 @@ fn draw_input(f: &mut Frame, area: Rect, app: &App) {
         inner_w,
     );
 
-    // The same argument one axis over, and the axis the box loses rows on for
-    // two independent reasons: `draw` caps its height at eight rows, and
-    // `Layout::vertical` squeezes it below even that when the pane is short —
-    // seven rows already do not fit an eighteen-row terminal. Either way
-    // `rows()` outruns `area`, and the row that goes missing is the last one,
-    // which is the one being typed on. `area.height` rather than the cap,
-    // because only the area knows which of the two did the cutting.
+    // Rows can be lost to the eight-row cap or to `Layout` squeezing the box; `area.height`
+    // is the number that knows which, and the row that goes missing is the one being typed on.
     let inner_h = area.height.saturating_sub(2);
     let vscroll = u16::try_from(crow.saturating_sub(usize::from(inner_h.saturating_sub(1))))
         .unwrap_or(u16::MAX);
@@ -1005,13 +708,8 @@ fn draw_input(f: &mut Frame, area: Rect, app: &App) {
             );
             let mut spans = vec![prompt];
             if i == crow {
-                // Draw the caret as a cell so it is visible on any terminal,
-                // including one sitting past the end of the line. One *grapheme
-                // cluster*, not one char: a char stops after the first codepoint
-                // of a ZWJ sequence or of a base plus a combining mark, which
-                // both styles half a glyph and — because a span is segmented on
-                // its own — hands ratatui two clusters where the text has one,
-                // changing what the row is as wide as.
+                // Draw the caret as a cell so it is visible on any terminal, including one past the end of the line.
+                // Style one grapheme cluster, not one char: a char stops inside a ZWJ sequence or a base + combining mark, so the glyph is half styled and one cluster becomes two spans.
                 let c1 = text[ccol..]
                     .graphemes(true)
                     .next()
@@ -1042,7 +740,6 @@ fn draw_input(f: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-/// Centre a rect inside `area`, inset by `dx`/`dy` on each side.
 fn inset(area: Rect, dx: u16, dy: u16) -> Rect {
     let w = area.width.saturating_sub(dx * 2).max(1).min(area.width);
     let h = area.height.saturating_sub(dy * 2).max(1).min(area.height);
@@ -1054,9 +751,8 @@ fn inset(area: Rect, dx: u16, dy: u16) -> Rect {
     }
 }
 
-/// The selection, wrapped, over the source view. Read-only: it answers "what
-/// did I actually select" for a block whose lines run off the edge, without
-/// touching the cursor or the one-line-per-row mapping underneath.
+/// The selection, wrapped, over the source view. Read-only: moves neither the cursor nor
+/// the one-line-per-row mapping.
 fn draw_peek(f: &mut Frame, area: Rect, app: &mut App) {
     let popup = inset(area, 2, 1);
     let text = crate::wrap::visible(&app.peek_text());
@@ -1099,32 +795,15 @@ fn draw_peek(f: &mut Frame, area: Rect, app: &mut App) {
     f.render_widget(Paragraph::new(shown).block(block.title(title)), popup);
 }
 
-/// Whether the cursor is inside `i`'s lines — what the `▸` marker points at.
 fn annotation_here(app: &App, i: usize) -> bool {
     app.annotations
         .get(i)
         .is_some_and(|a| a.covers_line(app.cursor.line))
 }
 
-/// Which entry the pane must keep on screen, and the window that does it.
-///
-/// The pane is four content rows and the list is not scrollable, so a fifth
-/// annotation used to fall off the bottom with nothing to say it had: the
-/// count in the footer went to five and the list still ended at four, and the
-/// `▸` marker pointed at an entry that was not there. `STATUS.md` recorded
-/// that the pane does not scroll; what it did not record is that the pane did
-/// not admit it.
-///
-/// The entry to keep is the one the marker is on. Failing that — the cursor is
-/// somewhere unannotated — it is the last one, because the pane is a log and
-/// the useful end of a log is the newest entry. That is also the one just
-/// written, though `commit_comment` leaves the cursor on it and so reaches it
-/// by the first rule.
-///
-/// The window ends on that entry, the same arithmetic `draw_input` uses for the
-/// row being typed on. Deliberately not a scroll position of its own: a fifth
-/// piece of state to keep in step with a list that `x` can delete from, bought
-/// for a pane whose entire job is to be glanced at.
+/// The window of entries shown: the one the `▸` marker is on, or the last one when the cursor
+/// is unannotated. The window ends on that entry. It keeps no scroll position of its own, so it
+/// cannot drift from the list `x` edits.
 fn annotation_window(app: &App, h: usize) -> (usize, usize) {
     if h == 0 || app.annotations.is_empty() {
         return (0, 0);
@@ -1148,9 +827,7 @@ fn draw_annotations(f: &mut Frame, area: Rect, app: &App) {
             .iter()
             .enumerate()
             .map(|(row, a)| {
-                // The number is the entry's place in the whole list, not in the
-                // window: `x remove` acts on the cursor and the numbers are how
-                // you check you are about to remove the one you mean.
+                // The number is the entry's place in the whole list: `x remove` acts on the cursor, and the number lets you check which entry that is.
                 let i = top + row;
                 let loc = match &a.at {
                     None => "document".to_string(),
@@ -1172,13 +849,8 @@ fn draw_annotations(f: &mut Frame, area: Rect, app: &App) {
                         format!(" {} ", if annotation_here(app, i) { "▸" } else { " " }),
                         Style::default().fg(Color::Yellow),
                     ),
-                    // Each column is padded to 13 and then always given a
-                    // space of its own. Padding to 14 with nothing after it ran
-                    // a column that filled it straight into the next: a block
-                    // selection's kind is `list-item..list-item`, and the row
-                    // read `list-item..list-itemmerge these bullets`. The
-                    // location is never cut — it is how an entry is found —
-                    // but the kind is, since its head says which it is.
+                    // Padded to 13 and then a separator, so a long kind cannot run into the text.
+                    // The location is never cut (it is how an entry is found); the kind is.
                     Span::styled(
                         format!("{} {:<13} ", i + 1, loc),
                         Style::default().fg(Color::Magenta),
@@ -1195,11 +867,8 @@ fn draw_annotations(f: &mut Frame, area: Rect, app: &App) {
             .collect()
     };
 
-    // `{first}-{last}/{total}` again, the third place the app answers "what
-    // part of this am I looking at" and the same answer each time. Only when
-    // some of the list is off screen, and only when the border can hold it —
-    // the alternative to dropping it is ratatui truncating it into a
-    // half-number, which is worse than the bare title it replaces.
+    // Shown only when part of the list is off screen and the border has room; a truncated
+    // half-number would be worse than the bare title.
     let counted = format!(" annotations {}-{end}/{} ", top + 1, app.annotations.len());
     let title = if end - top < app.annotations.len()
         && cells_claimed(&counted) <= usize::from(area.width).saturating_sub(2)
@@ -1215,32 +884,9 @@ fn draw_annotations(f: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-/// Hint lines from fullest to barest. The full one is ~105 columns; in a
-/// narrower pane it used to be cut mid-word, losing `c comment · x remove ·
-/// q quit` — precisely the part a first-time reader needs. Whichever variant
-/// fits the room available wins, and `q quit` survives to the very last.
+/// Hint lines from fullest to barest; `draw_footer` takes the first that fits, so `q quit` must stay on every rung.
 ///
-/// The table also sets where the status field starts appearing: `status_floor`
-/// reads the floor off these widths, and for `KEYS` it is the third rung that
-/// decides it — 50 cells, so 80 columns. Widen that rung by one cell and an
-/// 80-column terminal loses the only confirmation `x remove` gives. Under that
-/// budget it documents movement by naming `[/] marks` and not `hjkl`, `w/b`,
-/// `v/V` or `+/-`. Every one of those four moves the cursor somewhere the
-/// reader can already see; `[` and `]` are the only keys that reach a mark
-/// off screen, which is the whole point of a fringe you work down. They also
-/// answer with `question 2/5` in the status field this rung has just bought,
-/// so the nine cells they cost name a position the pane could not otherwise
-/// report — the argument that used to buy `v/V` its three cells here, and the
-/// rung below still spends them on `w/b`.
-///
-/// `c comment`, not `Enter comment`, from this rung down: `c` stays bound
-/// (see the dispatch in `main.rs`) and spells the same action four cells
-/// cheaper, which is `[/] marks` nearly half paid for.
-///
-/// `? help` took `z peek`'s place on the middle rungs, cell for cell, so no
-/// budget above moved: the overlay lists `z` and everything else, and a hint
-/// line that can name one more key should name the one that names the rest.
-/// It gets a rung of its own just above the barest, which keeps `q quit`.
+/// The third rung's 50 cells set the status floor (see `status_floor`). They buy `[/] marks` rather than `hjkl` and friends, because `[` and `]` are the only keys that reach a mark off screen. From the third rung down `c comment` replaces `Enter comment`: same action, four cells cheaper.
 const KEYS: [&str; 7] = [
     "hjkl move · ^d/^u/^f/^b page · J/K unit · w/b inline · v units · V lines · +/- widen/narrow · z peek · [/] marks · Enter comment · x remove · ? help · q quit",
     "hjkl · J/K unit · w/b inline · v/V select · +/- widen · z peek · [/] marks · Enter comment · x remove · ? help · q quit",
@@ -1255,45 +901,18 @@ const PEEK_KEYS: [&str; 2] = ["j/k scroll · z or Esc closes", "z closes"];
 
 const STATUS_W: u16 = 28;
 
-/// What a rung costs on its own: one column of leading space, then the hints.
-///
-/// `cells_drawn` because the comparison this feeds is against the footer pane,
-/// which a `Paragraph` truncates. It is the only site in the crate where the
-/// choice cannot be observed: the three tables above are compile-time constants
-/// of ASCII plus `·` and `—`, and the two measures agree on every character of
-/// them — `the_two_measures_agree_on_every_key_hint` says so, and would fail if
-/// a rung ever grew a character where they do not. The rule still decides it,
-/// because "it does not matter here" is a fact about today's strings and not
-/// about the function.
+/// Width of a rung plus its leading space, measured with `cells_drawn`, the measure the footer is cut by. It agrees with `cells_claimed` only because the tables are ASCII plus `·` and `—`; `the_two_measures_agree_on_every_key_hint` guards that.
 fn hints_w(keys: &str) -> usize {
     1 + cells_drawn(keys)
 }
 
-/// …and what it costs with the status field beside it, one column between the
-/// two so they never abut.
 fn hints_and_status_w(keys: &str) -> usize {
     hints_w(keys) + 1 + usize::from(STATUS_W)
 }
 
-/// The narrowest pane that shows the status field, read off the rung table.
+/// The narrowest pane that shows the status field, derived from the rung table so that editing a hint string moves it.
 ///
-/// Rung `i` is what the hints alone would pick for every width from
-/// `hints_w(table[i])` up to `hints_w(table[i - 1]) - 1`; wider than that and
-/// the fuller rung above takes over. The field is free — costs no rung —
-/// exactly where `hints_and_status_w(table[i])` still lands inside rung `i`'s
-/// own band, and the floor is the narrowest such width in the table. The first
-/// rung's band has no ceiling, so a candidate always exists.
-///
-/// That floor is also the lowest one the two monotonicities allow: one column
-/// below it the field only fits beside a rung barer than the one that pane
-/// already shows, so buying it there would take hints away from a *widening*
-/// pane. For `KEYS` the floor is 80: at 80 columns the rung the hints alone
-/// would pick is the 50-cell one, and 50 + 30 is exactly the room an 80-column
-/// pane has, so the field costs that pane nothing. At 79 it would cost a rung.
-///
-/// Derived, never written down. A hard-coded 80 is right for `KEYS` today and
-/// wrong the moment a hint string is edited — and `INPUT_KEYS` and `PEEK_KEYS`
-/// have floors of their own, 53 and 58.
+/// Rung `i` is what the hints alone pick for widths from `hints_w(table[i])` up to `hints_w(table[i - 1]) - 1`. The field is free where `hints_and_status_w(table[i])` still lands inside that band, and the floor is the narrowest such width. One column below, the field would fit only beside a barer rung.
 fn status_floor(table: &[&str]) -> usize {
     let mut floor = usize::MAX;
     let mut ceiling = usize::MAX; // nothing is fuller than the first rung
@@ -1316,23 +935,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         &KEYS
     };
 
-    // Below `status_floor` the key hints come first: they are the only
-    // documentation on screen, and the status field is a luxury bought only
-    // where it costs no rung.
-    //
-    // Deciding the status first — and against the *barest* rung, `q quit` —
-    // made the footer non-monotonic in width: from 36 to 57 columns the
-    // 28-column status field was affordable next to `q quit` and so was always
-    // taken, forcing the barest rung even though dropping the status would have
-    // fitted two rungs more. Widening the terminal from 35 to 36 columns
-    // therefore *removed* the key hints.
-    //
-    // Testing affordability against the rung *just chosen* brought the same
-    // fault back on the other axis: `cells_drawn(keys)` jumps a whole rung gap at each
-    // boundary, so the right-hand side of that test outran the left and the
-    // field vanished by *widening* — on at 94 columns, gone at 95. At and above
-    // the floor the field is therefore reserved outright and the rung is picked
-    // from what is left, which is monotone in width on both axes.
+    // Below the floor hints come first, since they are the only documentation on screen. At and above it the status is reserved before the rung is picked; deciding against the rung just chosen made the footer non-monotonic in width.
     let status_w = if width >= status_floor(table) {
         STATUS_W
     } else {
@@ -1350,11 +953,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         })
         .unwrap_or("q");
 
-    // The reserved field decided the rung; the status may then grow left into
-    // whatever that rung leaves unused, which can change nothing already
-    // decided. `STATUS_W` alone cut `block selection — J/K to extend` to
-    // `…J/K to ext` at 80, 95 and 120 columns, though at 95 and 120 the rung
-    // left fifteen and forty columns standing empty beside it.
+    // The rung is decided; the status may now grow into the columns it leaves unused.
     let status_w = if status_w == 0 {
         0
     } else {
@@ -1381,9 +980,8 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-/// `s` cut to `max` cells, with `…` marking the cut. The head is kept: a
-/// status says what just happened first and adds detail after, and a block
-/// kind is recognisable from its first few letters.
+/// `s` cut to `max` cells, with `…` marking the cut. The head is kept: a status
+/// leads with what just happened.
 fn ellipsize(s: &str, max: usize) -> String {
     if cells_drawn(s) <= max {
         return s.to_string();
@@ -1415,11 +1013,7 @@ mod tests {
 
     const DOC: &str = "# Steps\n\n- [ ] Add validation to the login form\n- [ ] Write tests\n\nUse `parse_document` here.\n";
 
-    /// Render into an in-memory backend and return the screen as text. The only
-    /// way to exercise the drawing code without a tty.
-    /// The raw cells, for the handful of assertions that are about *style* —
-    /// the string harness below throws styles away, which is exactly how the
-    /// vanishing cursor went unnoticed.
+    /// The raw cells, for assertions about style. `render` throws styles away.
     fn render_buf(app: &mut App, w: u16, h: u16) -> ratatui::buffer::Buffer {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         let mut scroll = Anchor::default();
@@ -1427,8 +1021,7 @@ mod tests {
         term.backend().buffer().clone()
     }
 
-    /// Is there a cursor cell anywhere on screen? Yellow background, and only
-    /// the cursor uses it.
+    /// Is there a cursor cell anywhere on screen? Only the cursor uses a yellow background.
     fn has_cursor(buf: &ratatui::buffer::Buffer) -> bool {
         (0..buf.area.height)
             .any(|y| (0..buf.area.width).any(|x| buf[(x, y)].style().bg == Some(Color::Yellow)))
@@ -1475,13 +1068,9 @@ mod tests {
         app.editor.set("model layer");
         app.commit_comment();
         let screen = render(&mut app, 100, 24);
-        // The dot sits in the gutter, pinned to the line number. It no longer
-        // carries the count — `annotations_on` can exceed 1, and the pane below
-        // lists each one; what the gutter owes you is "there is something here"
-        // at a position no line length can push off the screen.
-        // The dot is independent of the selection bar: committing collapsed the
-        // selection back onto the cursor's block, so line 3 keeps its dot and
-        // loses its bar.
+        // The gutter dot marks that something is here, not how many: the pane lists each.
+        // It is independent of the selection bar: committing collapses the selection onto
+        // the cursor's block, so line 3 keeps its dot and loses its bar.
         assert!(screen.contains("   3● "), "{screen}");
         assert!(screen.contains("   4●▍"), "{screen}");
         assert!(screen.contains("L3-4"));
@@ -1494,7 +1083,6 @@ mod tests {
         app.cursor = Pos::new(6, 6);
         app.contract(); // paragraph -> the code span, columns 5..20
         let screen = render(&mut app, 100, 24);
-        // segmenting must not drop or duplicate any of the line's text
         assert!(screen.contains("Use `parse_document` here."));
         assert!(screen.contains("code-span L6:5-20"));
     }
@@ -1544,7 +1132,6 @@ mod tests {
 
     #[test]
     fn syntax_marks_do_not_disturb_the_rendered_text() {
-        // Highlighting adds styles, never characters.
         let src = "## Steps\n\n- [ ] Use `parse_document` and **mind** the [docs](https://x.dev)\n";
         let mut app = App::open("PLAN.md".into(), src, Format::Markdown);
         let screen = render(&mut app, 100, 16);
@@ -1578,9 +1165,6 @@ mod tests {
         render(&mut app, 10, 3);
     }
 
-    /// Found by running the TUI in a 95-column pane: the path was first in the
-    /// title and long enough to push every other field past the border, so the
-    /// live selection readout — the only part that changes — was never visible.
     #[test]
     fn a_long_path_never_costs_the_selection_readout_in_the_title() {
         let long = "/tmp/claude-1000/-home-markus-Stuff-2026-07-27-scratch-marginal/\
@@ -1606,8 +1190,6 @@ mod tests {
         assert!(!screen.contains('…'), "{screen}");
     }
 
-    /// The same temp path, labelled: the title names what is being reviewed and
-    /// needs no eliding at all, because the label is short by construction.
     #[test]
     fn a_label_replaces_the_path_in_the_title() {
         let long = "/tmp/claude-1000/-home-markus-Stuff-2026-07-27-scratch-marginal/\
@@ -1625,11 +1207,8 @@ mod tests {
         assert_eq!(shorten_path("short.md", 20), "short.md");
         assert_eq!(shorten_path("/a/b/c/long.md", 8), "…long.md");
         assert_eq!(shorten_path("/a/b/c/long.md", 1), "…");
-        // Nothing, not an ellipsis: a zero-cell budget cannot pay for the one
-        // cell an ellipsis costs, and the cell it used to take was the pad
-        // space that keeps the title off the corner.
+        // Nothing, not an ellipsis: a zero-cell budget cannot pay for the ellipsis.
         assert_eq!(shorten_path("/a/b/c/long.md", 0), "");
-        // multibyte must not be sliced apart
         assert_eq!(shorten_path("/tmp/Prüfen/köde.md", 8), "…köde.md");
         // …and neither must a grapheme cluster. Cutting after `日` would leave
         // the combining acute to attach itself to the ellipsis.
@@ -1658,10 +1237,7 @@ mod tests {
         })
     }
 
-    /// Comment texts whose caret arithmetic differs. `ｶﾞ` is here because
-    /// `wrap::cells_claimed` and ratatui's `cell_width` disagree about it by one column
-    /// (see `cac34c1`), so a scroll measured with the former is short by a
-    /// column per pair.
+    /// Comment texts whose caret arithmetic differs. `ｶﾞ` is the dakuten quirk (`cac34c1`).
     const CARET_TEXTS: [(&str, &str); 5] = [
         (
             "ascii",
@@ -1676,13 +1252,10 @@ mod tests {
         ("dakuten", "ｶﾞｶﾞｶﾞｶﾞｶﾞｶﾞｶﾞｶﾞｶﾞｶﾞｶﾞｶﾞｶﾞｶﾞｶﾞｶﾞｶﾞｶﾞｶﾞｶﾞ"),
     ];
 
-    /// A named caret position, as the motion that reaches it from the end.
     type CaretPos = (&'static str, fn(&mut crate::editor::Editor));
 
-    /// Caret positions reachable by a binding, `set` having left it at the end.
-    /// `left` is the interesting one: it is the only one that parks the caret
-    /// *on* the last grapheme rather than on the space past it, and a space is
-    /// one cell whatever the text is made of.
+    /// Caret positions reachable from the end, where `set` leaves the caret. `end-1` is
+    /// the one that parks it *on* the last grapheme rather than on the space past it.
     const CARET_POSITIONS: [CaretPos; 6] = [
         ("end", |_| {}),
         ("home", crate::editor::Editor::home),
@@ -1698,16 +1271,7 @@ mod tests {
         ("end-1", crate::editor::Editor::left),
     ];
 
-    /// `Editor::rows` splits on `\n` only, so a comment typed without `C-j` is
-    /// one row however long. With no wrap and no scroll the paragraph was
-    /// clipped at the border and the caret — a styled cell like any other — was
-    /// clipped with it, so everything typed past the edge happened blind. The
-    /// source view protects the same invariant with a marker; the comment box
-    /// had nothing.
-    ///
-    /// The scroll that fixed that was a cell count taken against the caret's
-    /// *left* cell, which is right for ASCII and wrong for everything wider.
-    /// Hence the sweep: 5 texts × 6 caret positions × every width from 4 to 120.
+    /// Swept over every width from 4 to 120. Scroll arithmetic is in cells: a count against the caret's left cell is right for ASCII and wrong for wider clusters.
     #[test]
     fn the_comment_caret_stays_on_screen_however_long_the_comment() {
         for (tname, text) in CARET_TEXTS {
@@ -1727,12 +1291,6 @@ mod tests {
         }
     }
 
-    /// The caret cell must hold the whole cluster the caret sits on. It was cut
-    /// with `char_indices().nth(1)`, which is the first *codepoint*: for a ZWJ
-    /// family or a skin-tone modifier that styles a fragment and — because a
-    /// span is segmented on its own — hands ratatui several clusters where the
-    /// text has one, so the row is laid out at a width the scroll never
-    /// accounted for.
     #[test]
     fn the_caret_covers_the_whole_grapheme_cluster_it_sits_on() {
         for g in ["a", "漢", "👨‍👩‍👧‍👦", "❤️", "👍🏽", "ｶﾞ"] {
@@ -1750,8 +1308,8 @@ mod tests {
         }
     }
 
-    /// A comment of `n` rows, each row a word no other row contains, with the
-    /// caret left at the end of the last one — where typing would put it.
+    /// A comment of `n` rows, each a word no other row contains. The caret is left at the
+    /// end, where typing would put it.
     fn comment_of_rows(n: usize) -> String {
         (1..=n)
             .map(|i| format!("row{i}"))
@@ -1759,15 +1317,7 @@ mod tests {
             .join("\n")
     }
 
-    /// The comment box clipped vertically without scrolling: `draw` caps its
-    /// height at eight rows, and `Layout::vertical` takes more off it than that
-    /// on a short pane — seven rows of comment do not fit an eighteen-row
-    /// terminal. Both cut the *last* row, which is the one being typed on, so
-    /// the caret, the text under it and any marker went missing together.
-    ///
-    /// The sweep starts at nine rows of terminal because below that the box has
-    /// no content row at all — the annotations pane keeps its six whatever else
-    /// is starved — which is a layout-priority defect and not this one.
+    /// `draw` caps the comment box at eight rows, and on a short pane the layout can cut the row being typed on. The sweep starts at nine terminal rows, where the box first has a content row.
     #[test]
     fn the_row_being_typed_on_is_visible_however_many_rows_the_comment_has() {
         for h in 9u16..=30 {
@@ -1789,8 +1339,6 @@ mod tests {
         }
     }
 
-    /// Scrolling down must not cost the rows above it: the box shows a window
-    /// ending on the row being typed on, not just that row.
     #[test]
     fn a_scrolled_comment_box_still_fills_itself_with_the_rows_above() {
         let mut app = App::open("PLAN.md".into(), DOC, Format::Markdown);
@@ -1820,8 +1368,6 @@ mod tests {
         );
     }
 
-    /// A caret past the end of the line has no grapheme of its own, so it is
-    /// drawn as a space — one cell wide however wide the text before it is.
     #[test]
     fn the_caret_past_the_end_of_a_line_is_a_space() {
         for g in ["a", "漢", "👨‍👩‍👧‍👦"] {
@@ -1834,9 +1380,6 @@ mod tests {
         }
     }
 
-    /// `caret_hscroll` never scrolls the caret off the left edge to get it off
-    /// the right one, and never asks for an offset ratatui would round down —
-    /// every answer is a cumulative grapheme width of what precedes the caret.
     #[test]
     fn caret_hscroll_lands_on_a_reachable_offset_left_of_the_caret() {
         for before in ["", "ab", "漢漢漢", "a漢b👍🏽c", "ｶﾞｶﾞｶﾞ"] {
@@ -1865,10 +1408,9 @@ mod tests {
     /// the status field itself reached the terminal.
     const STATUS_PROBE: &str = "annotation removed";
 
-    /// The footer as rendered at width `w`: which rung of `table` is on the last
-    /// row, and whether the status field came with it. `usize::MAX` for the rung
-    /// when none of them is there at all — barer than any real rung, which is
-    /// what a pane too narrow for even `q quit` deserves.
+    /// The footer as rendered at width `w`: the rung of `table` on the last row, and whether
+    /// the status field came with it. `usize::MAX` when no rung is there, which is what a
+    /// pane too narrow for `q quit` deserves.
     fn footer_at(setup: fn(&mut App), table: &[&str], w: u16) -> (usize, bool) {
         let mut app = App::open("PLAN.md".into(), DOC, Format::Markdown);
         setup(&mut app);
@@ -1887,23 +1429,7 @@ mod tests {
         (rung, row.contains(STATUS_PROBE))
     }
 
-    /// Widening the pane must take nothing away — neither hints nor status.
-    ///
-    /// Hints: the status field was once decided first and against the *barest*
-    /// rung, so from 36 to 57 columns the 28-column field was always affordable
-    /// next to `q quit` and therefore always taken, forcing the barest rung
-    /// even though dropping it would have fitted two rungs more. Going from 35
-    /// to 36 columns removed `c comment · x remove` from the screen.
-    ///
-    /// Status: testing the field against the rung just chosen moved the same
-    /// fault to the other axis. `cells_drawn(keys)` jumps 31 and 38 cells at the
-    /// `KEYS` rung boundaries, so the field was on at 94 columns and gone at 95,
-    /// on at 132 and gone at 133 — absent at 80 and 140, the two commonest
-    /// terminal widths, and it is the only confirmation `x remove` gives.
-    ///
-    /// Both axes, all three tables, and out to 250 columns: `INPUT_KEYS` and
-    /// `PEEK_KEYS` escaped the second fault only because their rung gaps happen
-    /// to be under the width of the status field, which nothing recorded.
+    /// Widening the pane must never lose a hint or the status, on either axis, out to 250 columns.
     #[test]
     fn the_footer_never_loses_hints_or_status_as_the_pane_widens() {
         fn sweep(name: &str, setup: fn(&mut App), table: &[&str]) {
@@ -1933,19 +1459,13 @@ mod tests {
             &PEEK_KEYS,
         );
 
-        // The widths that motivated the reserve: `x remove` has no undo and no
-        // prompt, and the field used to be missing at both of the commonest
-        // terminal sizes. 80 is an anchor on the rung table, not just on the
-        // reserve — the floor is derived, so a third rung one cell wider than
-        // its 50-cell budget puts the field out of reach of an 80-column pane
-        // again without touching a line of the footer's arithmetic.
+        // 80 and 140 are common terminal widths, and `x remove` has no undo: its only
+        // confirmation is the status field.
         assert!(footer_at(|_| {}, &KEYS, 80).1, "no status at 80 columns");
         assert!(footer_at(|_| {}, &KEYS, 140).1, "no status at 140 columns");
     }
 
-    /// `q quit` is on every rung, the barest included, and `? help` reaches
-    /// every width from the second-barest rung up — at 80 columns alongside
-    /// the status field, whose budget it did not move.
+    /// `q quit` is on every rung. `? help` is on every rung but `c comment` and the barest.
     #[test]
     fn every_footer_rung_keeps_quit_and_most_offer_help() {
         assert_eq!(KEYS[KEYS.len() - 1], "q quit");
@@ -1964,12 +1484,10 @@ mod tests {
         );
     }
 
-    // ---- the question mark in the gutter -----------------------------------
-
     const QDOC: &str = "# Review\n\nShould I add validation?\n\nThe parser is fine.\n";
 
-    /// The gutter cell between the line number and the selection bar. Column
-    /// index is `lineno_w`, and `lineno_w` has a floor of `LINENO_MIN`.
+    /// The gutter cell between the line number and the selection bar: `LINENO_MIN` columns
+    /// into the body, past the left border.
     fn gutter_mark(buf: &ratatui::buffer::Buffer, row: u16) -> String {
         // +1 for the border ratatui draws around the body pane.
         buf[(1 + u16::try_from(LINENO_MIN).unwrap(), row)]
@@ -1977,14 +1495,12 @@ mod tests {
             .to_string()
     }
 
-    /// One cell, two states — and the transition between them is the feature:
-    /// the fringe is a worklist that drains as you answer.
+    /// One cell, two states. The transition is the feature: the fringe is a worklist that
+    /// drains as you answer.
     #[test]
     fn an_unanswered_question_shows_in_the_gutter_and_becomes_a_dot_when_answered() {
         let mut app = App::open("REVIEW.md".into(), QDOC, Format::Markdown);
-        // Row 0 is the border, so row N is source line N. Height 20, not 12:
-        // the annotations pane is a fixed six rows, and at 12 the body pane is
-        // three lines tall and row 5 is that pane's border rather than line 5.
+        // Row 0 is the border, so row N is source line N.
         let buf = render_buf(&mut app, 80, 20);
         assert_eq!(gutter_mark(&buf, 3), "?", "line 3 asks something");
         assert_eq!(gutter_mark(&buf, 5), " ", "line 5 does not");
@@ -2015,14 +1531,10 @@ mod tests {
         assert_eq!(col(&a), col(&b), "body text starts in the same column");
     }
 
-    // ---- the step glyph in the gutter --------------------------------------
-
     const SDOC: &str = "Plan:\n\n1. first\n2. second\n";
 
-    /// The same worklist, one glyph further out: a step of a numbered plan shows
-    /// `▸` until you comment on it, and the steps you have not reached keep
-    /// theirs. This is the fringe on a reply that asks nothing at all, where
-    /// before there was nothing in the gutter to drain.
+    /// A step of a numbered plan shows `▸` until commented on: the fringe for a reply that
+    /// asks nothing.
     #[test]
     fn a_step_shows_in_the_gutter_and_becomes_a_dot_when_commented_on() {
         let mut app = App::open("REPLY.md".into(), SDOC, Format::Markdown);
@@ -2045,10 +1557,7 @@ mod tests {
         assert_eq!(gutter_mark(&buf, 4), "▸", "step 2 is still outstanding");
     }
 
-    /// All three glyphs have to be single-width, or the fixed two-cell gutter
-    /// stops lining up with the body column beside it. A lone `1.` is no
-    /// enumeration, so the left-hand document has the same first line and no
-    /// glyph — which makes this a comparison of the gutter and nothing else.
+    /// The left document has no glyph (a lone `1.` is no enumeration), so only the gutter differs.
     #[test]
     fn the_step_glyph_does_not_shift_the_body_column() {
         let mut plain = App::open("R.md".into(), "1. first only\n", Format::Markdown);
@@ -2064,8 +1573,6 @@ mod tests {
         assert_eq!(col(&a), col(&b), "body text starts in the same column");
     }
 
-    /// The full hint line is ~105 columns; in a 95-column pane it was cut
-    /// mid-word, hiding `q quit` from the one reader who needs it most.
     #[test]
     fn narrow_footers_fall_back_to_shorter_key_hints() {
         for w in [120u16, 95, 60, 30, 12] {
@@ -2078,11 +1585,6 @@ mod tests {
         }
     }
 
-    /// The footer is the only documentation on screen, so a binding that never
-    /// appears at the widths the tool is actually used at may as well not
-    /// exist. Adding `[/] marks` to only the three widest variants left it
-    /// invisible at 80 and 90 — found by driving a real 90-column pane, not by
-    /// any test, which is why this one exists.
     #[test]
     fn the_mark_keys_are_documented_at_every_usable_width() {
         for w in [120u16, 95, 90, 80] {
@@ -2095,15 +1597,8 @@ mod tests {
         }
     }
 
-    // ---- the annotations pane ----------------------------------------------
-
-    /// The annotations pane's rect, from the same layout the renderer solves
-    /// rather than from arithmetic in the test. Getting it a row out reads the
-    /// first entry as the title and drops the last one.
-    /// The annotations pane, found on the screen by its title rather than by
-    /// re-solving the layout: its height depends on how many annotations there
-    /// are, and a helper that assumed one height put the title on the wrong
-    /// row the moment it changed.
+    /// The annotations pane, found by its title rather than by re-solving the layout. Its
+    /// height follows the list, so a fixed height would put the title on the wrong row.
     fn annotations_area(buf: &ratatui::buffer::Buffer) -> Rect {
         let row =
             |y: u16| -> String { (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect() };
@@ -2116,7 +1611,6 @@ mod tests {
         Rect::new(0, top, buf.area.width, bottom - top + 1)
     }
 
-    /// The pane's title, as it reached the screen.
     fn annotations_title(buf: &ratatui::buffer::Buffer) -> String {
         let y = annotations_area(buf).y;
         (0..buf.area.width)
@@ -2124,7 +1618,6 @@ mod tests {
             .collect::<String>()
     }
 
-    /// The pane's content rows, trimmed of their borders.
     fn annotation_rows(buf: &ratatui::buffer::Buffer) -> Vec<String> {
         let pane = annotations_area(buf);
         (pane.y + 1..pane.bottom() - 1)
@@ -2139,7 +1632,7 @@ mod tests {
             .collect()
     }
 
-    /// `n` annotations, one per paragraph, written in document order.
+    /// `n` annotations, one per paragraph, in document order.
     fn annotated(n: usize) -> App {
         let mut app = App::open("b.md".into(), &para_doc(n + 4), Format::Markdown);
         for i in 0..n {
@@ -2151,10 +1644,7 @@ mod tests {
         app
     }
 
-    /// Measured before this changed: eight annotations at 100x24 showed `1 L1`
-    /// through `4 L7` and stopped. No marker, no count, and the `▸` pointing at
-    /// the cursor's annotation was itself off the bottom — the footer said
-    /// `8 annotation(s)` beside a list of four.
+    /// Eight annotations do not fit in four rows, so the title must say which window is shown.
     #[test]
     fn the_annotations_pane_says_when_it_is_showing_only_some_of_them() {
         let mut app = annotated(8);
@@ -2169,9 +1659,6 @@ mod tests {
         assert!(rows[0].contains("note number 5"), "{rows:?}");
     }
 
-    /// The numbers name the entry's place in the list, not in the window: `x`
-    /// removes what the cursor is on, and the numbers are how you check you are
-    /// about to remove the one you mean.
     #[test]
     fn a_scrolled_pane_still_numbers_its_entries_from_the_whole_list() {
         let mut app = annotated(8);
@@ -2181,8 +1668,7 @@ mod tests {
         }
     }
 
-    /// The marker has to be on screen or it is pointing at nothing. It follows
-    /// the cursor up the document as well as down.
+    /// The marker has to be on screen, or it points at nothing.
     #[test]
     fn the_cursor_marker_is_always_inside_the_window() {
         let mut app = annotated(8);
@@ -2199,7 +1685,6 @@ mod tests {
         }
     }
 
-    /// Nothing hidden, nothing claimed: a list that fits keeps the bare title.
     #[test]
     fn a_pane_showing_every_annotation_does_not_count_them() {
         let mut app = annotated(3);
@@ -2208,9 +1693,8 @@ mod tests {
         assert!(!title.contains('/'), "{title}");
     }
 
-    /// A general comment has no line to show, so the pane names the document
-    /// instead, and the title bar counts it with the rest. The comment box says
-    /// what it is commenting on, which is how `C` is told apart from `c`.
+    /// A general comment has no line, so the pane names the document instead. The comment box
+    /// says what it is commenting on, which is how `C` differs from `c`.
     #[test]
     fn a_general_comment_is_listed_and_counted_but_marks_no_line() {
         let mut app = App::open("PLAN.md".into(), DOC, Format::Markdown);
@@ -2236,8 +1720,8 @@ mod tests {
         assert!(render(&mut app, 120, 24).contains("1 annotation ·"));
     }
 
-    /// `e` reopens the comment box on the annotation's own text, and the title
-    /// names which annotation is being rewritten rather than the selection.
+    /// `e` reopens the box on the annotation's own text, and the title names the annotation
+    /// being rewritten.
     #[test]
     fn editing_shows_the_old_text_and_names_the_annotation() {
         let mut app = App::open("PLAN.md".into(), DOC, Format::Markdown);
@@ -2251,8 +1735,6 @@ mod tests {
             assert!(screen.contains("first draft of a note"), "{w}: {screen}");
         }
     }
-
-    // ---- the scrollbar -----------------------------------------------------
 
     /// Track cells carrying the thumb, as offsets from the top of the track —
     /// so 0 is the first scrollable row and `h - 1` the last. Empty when no bar
@@ -2270,11 +1752,8 @@ mod tests {
         (1..=n).map(|i| format!("line {i}\n")).collect()
     }
 
-    /// Cells the track has, from the same layout the renderer solves rather
-    /// than from arithmetic in the test that drifts the moment a pane changes
-    /// height. `Length(0)` is the comment box, which is closed here, and the
-    /// annotations pane is sized for at most one annotation — every caller
-    /// has zero or one.
+    /// Track height from the renderer's own layout, not re-derived arithmetic. Assumes the
+    /// comment box is closed and at most one annotation.
     fn track_height(area: Rect) -> u16 {
         Layout::vertical([
             Constraint::Min(3),
@@ -2320,12 +1799,6 @@ mod tests {
         assert!(*bottom.first().unwrap() > 0, "{bottom:?}");
     }
 
-    /// The reason the bar is measured in rows and not in lines, as a test that
-    /// a line-measured bar fails: one line, thousands of rows. Scrolling
-    /// through it moves the screen and moves nothing about the line number, so
-    /// a thumb positioned by `scroll.line` sits still for the whole journey —
-    /// the pane scrolling under a motionless bar is precisely the ambiguity the
-    /// bar was added to remove.
     #[test]
     fn the_thumb_moves_while_scrolling_inside_a_single_very_tall_line() {
         let src = format!("short\n{}\nshort\n", "word ".repeat(4000));
@@ -2346,10 +1819,8 @@ mod tests {
         );
     }
 
-    /// Everything the bar paints has to be on the border and nowhere else. The
-    /// gutter and the body are laid inside `block.inner`, and the overflow
-    /// marker stops one column short of the border — so a thumb one column left
-    /// would sit on top of the marker, which is the one glyph that must survive.
+    /// The bar may paint only the border column. The overflow marker sits one column in from
+    /// it and must survive, so a thumb one column left would cover it.
     #[test]
     fn the_thumb_takes_the_border_column_and_leaves_the_body_alone() {
         let src = format!("{}\n{}", "x".repeat(200), tall_doc(500));
@@ -2373,7 +1844,6 @@ mod tests {
         }
     }
 
-    /// The source pane's bottom border, as text.
     fn bottom_border(buf: &ratatui::buffer::Buffer) -> String {
         let y = track_height(buf.area) + 1;
         (0..buf.area.width)
@@ -2381,9 +1851,6 @@ mod tests {
             .collect::<String>()
     }
 
-    /// The one thing the bar cannot say: a thumb at the bottom of the track
-    /// means "somewhere in the last screenful", because a cell is hundreds of
-    /// rows. The readout is what tells the two apart.
     #[test]
     fn the_bottom_border_says_which_rows_are_on_screen() {
         let mut app = App::open("b.md".into(), &para_doc(250), Format::Markdown);
@@ -2421,7 +1888,6 @@ mod tests {
         );
     }
 
-    /// Nothing to scroll, nothing to say — the same rule the bar follows.
     #[test]
     fn a_document_that_fits_gets_no_readout() {
         let mut app = App::open("s.md".into(), DOC, Format::Markdown);
@@ -2449,7 +1915,6 @@ mod tests {
         }
     }
 
-    /// Track cells carrying a mark, as `(offset, symbol)`.
     fn track_marks_on(buf: &ratatui::buffer::Buffer) -> Vec<(u16, String)> {
         let x = buf.area.width - 1;
         (1..buf.area.height)
@@ -2458,17 +1923,16 @@ mod tests {
             .collect()
     }
 
-    /// The track is a map of the fringe: an annotation off screen is a dot on
-    /// it, at the cell its line falls in. Without this the only way to find out
-    /// there is work five hundred lines down is to press `]` and be taken
-    /// there.
-    /// `n` one-line paragraphs, so every line is a navigation unit of its own —
-    /// `tall_doc` has no blank lines and comrak reads the whole of it as a
-    /// single paragraph, which puts every annotation on line 1.
+    /// `n` one-line paragraphs, so every line is a navigation unit of its own. `tall_doc` has
+    /// no blank lines, and comrak reads the whole of it as one paragraph, which puts every
+    /// annotation on line 1.
     fn para_doc(n: usize) -> String {
         (1..=n).map(|i| format!("line {i}\n\n")).collect()
     }
 
+    /// The track maps the fringe: an annotation far off screen is a mark on the track, in the
+    /// cell its line falls in. Without it, the only way to learn there is work down there is
+    /// to press `]`.
     #[test]
     fn the_track_shows_marks_that_are_nowhere_near_the_screen() {
         let mut app = App::open("b.md".into(), &para_doc(250), Format::Markdown);
@@ -2497,8 +1961,7 @@ mod tests {
         assert!(!thumb(&buf).contains(cell), "the thumb is not there yet");
     }
 
-    /// Same glyphs as the gutter, and the same drain: a `?` becomes a `●` when
-    /// the question is answered, on the track as well as beside the line.
+    /// Same glyphs and drain as the gutter, on the track too.
     #[test]
     fn an_answered_question_changes_glyph_on_the_track_too() {
         let src = format!("{}Is the parser fine?\n", "filler\n\n".repeat(200));
@@ -2522,15 +1985,9 @@ mod tests {
         assert_eq!(marks[0].1, "●", "answered — now an annotation");
     }
 
-    /// Found by driving a 100x30 pane over the 5,959-line corpus file: answer a
-    /// question and the thumb disappears. It is a one-cell thumb on a document
-    /// that size, and the cell it is on is the cell of the mark you have just
-    /// made — so the mark, painted over it, was the whole of the bar. Position
-    /// and content are layered into the one cell instead: the glyph says what
-    /// is there, the background says it is on screen.
-    ///
-    /// The suite could not have caught this. Every other track test looks at
-    /// symbols, and this failure leaves the symbol exactly where it should be.
+    /// One cell can hold a mark and the thumb at once. Position and content are layered into
+    /// that cell: the glyph says what is there, the background says it is on screen. Tests that
+    /// look only at symbols cannot see a thumb painted over.
     #[test]
     fn a_mark_the_pane_is_looking_at_keeps_both_the_mark_and_the_thumb() {
         let mut app = App::open("b.md".into(), &para_doc(250), Format::Markdown);
@@ -2557,16 +2014,10 @@ mod tests {
         assert_eq!(style.fg, Some(Color::Magenta), "and it is still a mark");
     }
 
-    /// A cell is hundreds of rows on a large file, so two marks land on one
-    /// cell routinely. The outstanding one has to be the one you see, or the
-    /// worklist reads as shorter than it is.
+    /// Marks share a track cell routinely on a large file. The outstanding one must be shown.
     #[test]
     fn an_open_question_outranks_an_annotation_in_a_shared_cell() {
-        // Two paragraphs two lines apart, certain to share a cell on a
-        // 500-line document: one asks, the other is annotated. Separate
-        // paragraphs so the annotation does not cover the question's line and
-        // answer it — `open_question_on` would then drop the question before
-        // the track ever sees it, and this would pass without testing anything.
+        // Two paragraphs two lines apart share a cell, and one of them is annotated. Separate paragraphs keep the annotation off the question's line; otherwise `open_question_on` drops the question before the track sees it and the test passes vacuously.
         let src = format!(
             "{}Is the parser fine?\n\nfiller\n{}",
             "filler\n\n".repeat(100),
@@ -2587,9 +2038,7 @@ mod tests {
         assert_eq!(marks[0].1, "?", "the answered dot hid the open question");
     }
 
-    /// A numbered plan four hundred lines down is on the track before you have
-    /// pressed a key, which is the difference between a worklist you can see the
-    /// shape of and one you discover by pressing `]` until it wraps.
+    /// Steps far down a plan reach the track without a key press.
     #[test]
     fn the_track_shows_the_steps_of_a_plan_below_the_screen() {
         let src = format!("{}1. first\n2. second\n", "filler\n\n".repeat(200));
@@ -2608,9 +2057,6 @@ mod tests {
         );
     }
 
-    /// Marks collide on a cell hundreds of rows tall, and the ranking there runs
-    /// the other way from the gutter's: what is outstanding has to be visible.
-    /// A question the document asked outranks a step it merely offered.
     #[test]
     fn an_open_question_outranks_a_step_in_a_shared_cell() {
         let src = format!(
@@ -2628,9 +2074,7 @@ mod tests {
         assert_eq!(marks[0].1, "?", "a step hid the open question");
     }
 
-    /// …and a step outranks a dot, for the same reason a question does: the dot
-    /// is work finished, and a track that shows the finished half of a cell reads
-    /// as a shorter worklist than it is.
+    /// A step outranks a dot in a shared cell: a dot is finished work and would hide the steps.
     #[test]
     fn a_step_outranks_an_annotation_in_a_shared_cell() {
         let src = format!(
@@ -2655,8 +2099,6 @@ mod tests {
         assert_eq!(marks[0].1, "▸", "the dot hid two outstanding steps");
     }
 
-    /// The bar is bounded by the track, and the track by the pane. Every width
-    /// and height the other layout tests sweep, plus the degenerate ones.
     #[test]
     fn the_scrollbar_stays_inside_its_track_at_every_size() {
         for h in 3u16..=40 {
@@ -2674,8 +2116,6 @@ mod tests {
             }
         }
     }
-
-    // ---- long lines --------------------------------------------------------
 
     /// 200 columns of prose in a 60-column pane.
     fn long_doc() -> String {
@@ -2699,8 +2139,7 @@ mod tests {
         );
     }
 
-    /// Found by probing: `$` on a long line moved the cursor to a column the
-    /// renderer never drew, so no cell on screen had the cursor style at all.
+    /// The cursor must always be drawn somewhere. Past the edge it is carried by the `›` marker.
     #[test]
     fn the_cursor_is_never_silently_off_screen() {
         let mut app = App::open("long.md".into(), &long_doc(), Format::Markdown);
@@ -2719,13 +2158,7 @@ mod tests {
         assert_eq!(buf[(x, 3)].style().bg, Some(Color::Yellow));
     }
 
-    /// File names whose cell width is neither their character count nor the sum
-    /// of their characters' widths. `cells_claimed` reads sequences: `✔\u{FE0F}` and the
-    /// keycap `1\u{FE0F}\u{20E3}` are two cells whole and one summed per char,
-    /// and the ZWJ family is two whole and eight summed. `日` is the plain
-    /// East-Asian-Wide case where char and cluster coincide; `ｶﾞ` is the case
-    /// where `cells_claimed` and ratatui's own `cell_width` disagree (see `cac34c1`);
-    /// ASCII is the control that must not regress.
+    /// Names whose cell width is neither their char count nor the sum of their chars' widths. `cells_claimed` measures whole sequences (VS16, keycap and ZWJ sequences are two cells, where summing per char gives one or eight); `ｶﾞ` is where it and `cell_width` disagree (`cac34c1`).
     const TITLE_NAMES: [(&str, &str); 6] = [
         ("ascii", "a-perfectly-ordinary-but-quite-long-file-name.md"),
         ("cjk", "日本語日本語日本語日本語日本語日本語.md"),
@@ -2753,34 +2186,14 @@ mod tests {
         u16::try_from(fixed + 2).unwrap()
     }
 
-    /// `width` is terminal cells but the budget and the cut counted characters,
-    /// so a wide-character path was under-counted by one per wide character. The
-    /// title overran the border and ratatui truncated it from the right, taking
-    /// the file name and extension — the very thing `shorten_path` keeps — with
-    /// no ellipsis to show it had happened.
-    ///
-    /// Counting *cells* per char fixed the East-Asian-Wide half and left the
-    /// other half in place, because `cells_claimed` is a measure of a string and the cut
-    /// summed it over chars. Two different answers to "how wide is this?" cannot
-    /// both be the budget.
-    ///
-    /// The slot is `width - 2`, the border between the corners. The old
-    /// assertion here said `width`, which is two cells of slack — enough for the
-    /// VS16 case to pass while the `d` of `.md` was cut off the screen. So the
-    /// budget is checked against the slot, and the *buffer* is checked for the
-    /// name the title claims to end with.
+    /// The title must fit its slot, and the file name it claims must be on the border. Budgets
+    /// count the string's cells, never chars or summed char widths: those disagree on VS16,
+    /// keycap and ZWJ sequences. The slot is `width - 2`, the border between the corners.
     #[test]
     fn the_title_fits_its_slot_and_keeps_the_file_name_on_screen() {
-        // The cut itself, in cells rather than characters.
         assert_eq!(shorten_path("日本語日本語日本.md", 9), "…日本.md");
         assert_eq!(shorten_path("仕様/設計メモ.md", 20), "仕様/設計メモ.md");
         assert!(cells_claimed(&shorten_path("日本語日本語日本.md", 9)) <= 9);
-        // …and in cells of the sequence, not cells summed over its chars. Both
-        // directions: summing gives one cell per VS16 sequence where the string
-        // is two, so this one used to come back a cell over budget —
-        // "…✔\u{FE0F}✔\u{FE0F}.md" is 8 cells in a slot of 7. And eight per ZWJ
-        // family where the string is two, so this one used to come back as
-        // "….md" with room to spare.
         assert_eq!(
             shorten_path("yyyy✔\u{FE0F}✔\u{FE0F}.md", 7),
             "…✔\u{FE0F}.md"
@@ -2788,10 +2201,7 @@ mod tests {
         assert_eq!(shorten_path("yy👩‍👩‍👧‍👦👩‍👩‍👧‍👦.md", 8), "…👩‍👩‍👧‍👦👩‍👩‍👧‍👦.md");
 
         for (kind, name) in TITLE_NAMES {
-            // Widths at which the title claims to end in the file name, and the
-            // buffer is therefore worth looking at. Counted so that a
-            // `shorten_path` which gave up and returned "…" everywhere would
-            // fail here rather than skip its way to green.
+            // Count the widths checked, so a shorten_path that always returned "…" fails here.
             let mut checked = 0usize;
             for w in narrowest_usable_width()..=160 {
                 let mut app = App::open("x.md".into(), DOC, Format::Markdown);
@@ -2804,24 +2214,18 @@ mod tests {
                     cells_claimed(&title)
                 );
 
-                // What the string says has to be what the screen shows. It was
-                // the gap between the two that hid this: the title ended in
-                // ".md " and the border ended in ".m".
+                // The title's claim and the screen must agree on the file name, not
+                // just on the budget.
                 if !title.ends_with(".md ") {
                     continue;
                 }
                 let buf = render_buf(&mut app, w, 24);
                 let row = top_row(&buf);
-                // ratatui measures the title twice: `Block` sizes its rect at
-                // `Line::width()` — plain `unicode-width`, the function `cells_claimed`
-                // is — and then fills the rect with a loop that advances by
-                // `cell_width`. Halfwidth katakana sound marks are the only
-                // characters where the two disagree (`cac34c1`), and the
-                // difference comes off the right-hand end. The rect is derived
-                // from the title, so no budget this function could pick would
-                // widen it. `overhang` is 0 for every other name here, which
-                // leaves the plain assertion "the name the title claims is on
-                // the border"; for `ｶﾞ` it says how much is unreachable.
+                // ratatui sizes the border with `Line::width()` (unicode-width) but fills it by
+                // `cell_width`. Halfwidth katakana sound marks are where the two differ
+                // (`cac34c1`), and the difference comes off the right-hand end. No budget
+                // could widen the rect, so `overhang` counts the cells that are
+                // unreachable; it is 0 for every other name here.
                 let overhang = title
                     .chars()
                     .filter(|c| matches!(*c, '\u{FF9E}' | '\u{FF9F}'))
@@ -2840,13 +2244,7 @@ mod tests {
         }
     }
 
-    /// The wrapped half of the same invariant. Rows are windows into the line
-    /// but not a cover of it: the space a line breaks at, and any trailing run
-    /// of spaces, sit outside every row so they overhang rather than take a row
-    /// of their own. A cursor mark on one of those bytes clipped against every
-    /// piece and survived on none, so no cell on screen carried the cursor —
-    /// and neither overflow net fires, because the row is neither empty nor
-    /// over-width. A markdown hard break is the everyday way to land there.
+    /// Rows are windows into the line, not a cover of it. The break space and trailing spaces sit outside every row, so a cursor there was clipped from every row and nothing drew it.
     #[test]
     fn the_cursor_survives_every_column_of_a_wrapped_line() {
         let doc = "aaaa bbbb cccc dddd eeee ffff gggg hhhh\nline one  \n";
@@ -2864,23 +2262,7 @@ mod tests {
         }
     }
 
-    /// The marker is poked straight into the last body cell. Where a
-    /// double-width grapheme covers the last two columns, that cell is its
-    /// continuation half: the buffer goes ill-formed and `Buffer::diff` skips
-    /// the cell after a wide symbol, so the marker reached the front buffer and
-    /// never the backend. `render_buf` returns the backend buffer, which is the
-    /// only place the difference shows.
-    ///
-    /// Both characters here are two cells on screen, but only one of them is
-    /// two cells according to `wrap::cells_claimed`. `cells_claimed` is plain `unicode-width`,
-    /// which calls the halfwidth dakuten U+FF9E zero-width; ratatui adds the
-    /// column back, so `cells_claimed("ｶﾞ")` is 1 where `"ｶﾞ".cell_width()` is 2. The
-    /// guard asked `cells_claimed`, saw a narrow cell, blanked nothing, and left the
-    /// original bug untouched on every dakuten line at every even width. Hence
-    /// the sweep: one width is not a test of a layout rule, and it is the even
-    /// ones that land the wide grapheme on the last two columns. `日` stays in
-    /// the sweep so this remains a test of the marker rather than a pin on one
-    /// Unicode quirk.
+    /// The marker is poked into the last body cell. Where a double-width grapheme covers the last two columns, that cell is its continuation half and `Buffer::diff` skips it, so only the backend buffer shows the marker. `ｶﾞ` is here because `cells_claimed` counts its dakuten as zero-width; `日` keeps the sweep a test of the marker.
     #[test]
     fn the_overflow_marker_survives_a_wide_last_column() {
         for ch in ["日", "ｶﾞ"] {
@@ -2899,9 +2281,6 @@ mod tests {
         }
     }
 
-    /// And the second thing it costs: the marker is what says where the cursor
-    /// is when the cursor itself is past the edge. On a CJK line both used to
-    /// vanish, leaving no indication anywhere on the row.
     #[test]
     fn a_cursor_past_the_edge_is_still_marked_on_a_wide_line() {
         let doc = format!("{}\n", "日".repeat(200));
@@ -2914,25 +2293,7 @@ mod tests {
         }
     }
 
-    /// Both of the overflow marker's decisions, on the character class where the
-    /// two measures disagree.
-    ///
-    /// *Whether* it fires was `Line::width() > body_w`. `Line::width()` sums
-    /// `Span::width()`, which is `cells_claimed`, so a row of halfwidth katakana
-    /// and dakuten reported half the columns it needs: 34 clusters in a 35-cell
-    /// body measured 34, so the row was judged to fit and ratatui then cut 33
-    /// of its 68 cells off the end with nothing on screen to say so. The band
-    /// swept is exactly the one where the two answers differ — wide enough for
-    /// the claimed width, too narrow for the drawn one.
-    ///
-    /// *What colour* it fires in was the same mistake one function along:
-    /// `cells_claimed` of the text before the cursor, against the same `body_w`.
-    /// The marker takes the cursor's colour when the cursor is off screen, and
-    /// on these lines the cursor was off screen from half the column the guard
-    /// thought. `9f17460` and `cac34c1` both left this one standing.
-    ///
-    /// Backend buffer for both, since a marker that never survives `Buffer::diff`
-    /// is present in the front buffer and absent from the terminal.
+    /// Both decisions of the overflow marker, on the class where the two measures disagree. Firing uses the drawn width (`cell_width`): `Line::width()` sums `cells_claimed` and halves a halfwidth katakana row. Colour follows the same rule. Asserted on the backend buffer, since a marker that never survives `Buffer::diff` is absent from the terminal.
     #[test]
     fn the_overflow_marker_fires_and_takes_its_colour_by_the_drawn_width() {
         // 34 clusters: 34 claimed cells, 68 drawn ones, and six bytes apiece.
@@ -2951,11 +2312,7 @@ mod tests {
                 "width {w}: a {body_w}-cell body holding 68 cells of line is not marked"
             );
 
-            // …and with the cursor past the last column the body can draw, the
-            // marker is the only thing left that can say where it is. The widest
-            // body here draws 32 clusters and the first half of the 33rd, so the
-            // 34th — six bytes to a cluster — is off screen at every width swept
-            // and on screen at none of them.
+            // …and with the cursor past the last column, the marker is the only thing left that can say where it is. The 34th cluster is off screen at every width swept.
             app.cursor = Pos::new(1, 33 * 6 + 1);
             let buf = render_buf(&mut app, w, 6);
             assert!(
@@ -2970,11 +2327,6 @@ mod tests {
         }
     }
 
-    /// The footer measures its key hints with `cells_drawn` because they are cut
-    /// to a pane, but every rung is a compile-time constant that both measures
-    /// agree on — so the choice is invisible today. This is what makes that
-    /// sentence true rather than hopeful: a rung that grows a halfwidth dakuten,
-    /// or any other character the two count differently, fails here.
     #[test]
     fn the_two_measures_agree_on_every_key_hint() {
         for table in [&KEYS[..], &INPUT_KEYS[..], &PEEK_KEYS[..]] {
@@ -2998,8 +2350,7 @@ mod tests {
         assert!(screen.contains("L3:197"), "{screen}");
     }
 
-    /// The dot used to trail the body text, which made it the first thing
-    /// truncated: an annotation you could not see you had made.
+    /// The dot sits before the body text, so truncation cannot take it.
     #[test]
     fn an_annotation_on_a_long_line_is_still_visible() {
         let mut app = App::open("long.md".into(), &long_doc(), Format::Markdown);
@@ -3020,11 +2371,7 @@ mod tests {
         assert!(screen.contains("20099"), "{screen}");
     }
 
-    // ---- peek --------------------------------------------------------------
-
-    /// ratatui's `styled_graphemes` filters control characters, so a tab was
-    /// deleted rather than expanded and every column after it drifted left by
-    /// one — a silent off-by-one in a tool whose entire output is columns.
+    /// column drifts left.
     #[test]
     fn a_tab_occupies_exactly_one_cell_so_columns_do_not_drift() {
         let mut app = App::open("t.md".into(), "a\tb\tc END\n", Format::Markdown);
@@ -3066,37 +2413,9 @@ mod tests {
         );
     }
 
-    /// Wrapping is the mode whose whole promise is that nothing runs off the
-    /// edge, and on a halfwidth-katakana line it broke that promise silently.
-    /// `wrap_line` packed rows to `cells_claimed`, which calls `U+FF9E`
-    /// zero-width; ratatui's `LineTruncator` cut them at `cell_width`, which does
-    /// not. Every row went to the pane at twice its budget and came back halved,
-    /// with no `›` to say so — the marker's own guard is `Line::width()`, the
-    /// same short measure, so it agreed the row fitted.
+    /// Every cluster of a wrapped line reaches the screen, and the row count matches `line_rows`. Wrapping packs whole clusters: a `ｶﾞ` split across rows would draw as two halves.
     ///
-    /// The assertion is on the backend buffer and it is a *census*: read the
-    /// body columns back out of the buffer and require them to spell the head of
-    /// the file, character for character, with no gap. Asserting "no `›`" would
-    /// pass on the bug, and asserting one row's width would pass on a row that
-    /// silently dropped its tail.
-    ///
-    /// The line is one word with no break point in it — no separator, and
-    /// halfwidth katakana is not wide — so it goes to `wrap_line`'s hard cut,
-    /// which packs a grapheme cluster at a time. `ｶﾞ` is one two-cell cluster
-    /// and a digit one cell, so a row is `body_w` cells or one short, when the
-    /// next cluster is `ｶﾞ` and only one column is left. The count is therefore
-    /// checked against the rows `line_rows` reports, exactly, and against
-    /// `body_w - 1` cells a row as a floor, so a row that drops its tail fails
-    /// either way. Clusters used to be split across rows here, `ｶ` at the end
-    /// of one and `ﾞ` at the head of the next; charging per grapheme is what
-    /// keeps a `✔\u{FE0F}` inside its pane, and it keeps this pair together.
-    ///
-    /// The counter between the clusters is not decoration. A line of one
-    /// repeated cluster cannot fail `starts_with`: every window of it is a
-    /// prefix, so a screen that skipped half of every row would still spell a
-    /// prefix of the file — and at an even body width it spells one of exactly
-    /// the right length too. Only text that says where it came from can tell
-    /// "the next `n` characters" from "some later `n` characters".
+    /// The counter between clusters matters: a repeated cluster is a prefix of itself at every offset, so only text that says where it came from catches a skipped row.
     #[test]
     fn every_cluster_of_a_wrapped_halfwidth_katakana_line_reaches_the_screen() {
         // Long enough to fill the viewport at the widest pane swept, so a short
@@ -3154,8 +2473,6 @@ mod tests {
         }
     }
 
-    /// A repeated line number reads as a repeated line. The number and the
-    /// annotation dot mark the line, so they belong to its first row only.
     #[test]
     fn the_gutter_numbers_a_line_once_however_many_rows_it_takes() {
         let mut app = App::open("long.md".into(), &long_doc(), Format::Markdown);
@@ -3167,8 +2484,6 @@ mod tests {
         assert!(app.row_count(3) > 1, "line 3 did not wrap");
     }
 
-    /// With truncation the cursor past the edge was carried by the `›` marker.
-    /// Wrapped, there is no edge to be past: it is drawn where it is.
     #[test]
     fn the_cursor_at_the_end_of_a_wrapped_line_is_drawn_on_its_own_row() {
         let mut app = App::open("long.md".into(), &long_doc(), Format::Markdown);
@@ -3223,12 +2538,8 @@ mod tests {
 | 22 | a much longer description | n |
 ";
 
-    /// `table.rs` asserts the columns it computed; this asserts the columns the
-    /// terminal ended up with, which is the only place the claim "the pipes line
-    /// up" is true or false. Reading them back off the backend buffer also means
-    /// the assertion cannot be satisfied by the same arithmetic that produced
-    /// the padding — the bug was exactly an arithmetic that disagreed with the
-    /// renderer.
+    /// Checks the columns the terminal shows, not the ones `table.rs` computed. An arithmetic
+    /// that disagrees with the renderer is what this catches.
     #[test]
     fn a_padded_table_puts_every_rows_pipes_in_the_same_screen_column() {
         let doc = "\
@@ -3257,11 +2568,8 @@ mod tests {
         }
     }
 
-    /// Aligning a table puts cells on the screen that no byte of the file
-    /// accounts for. Columns are still bytes of the *source*, so the same
-    /// selection must emit the same JSON with pretty on and off — and the
-    /// selection to prove it on is one inside a padded cell, which is where a
-    /// pad-aware column would be off by exactly the padding.
+    /// Columns stay source bytes, so the JSON must match with pretty on and off. The selection
+    /// is inside a padded cell, where a pad-aware column would be off by the padding.
     #[test]
     fn alignment_does_not_reach_the_output_contract() {
         let mut app = App::open("t.md".into(), TABLE_DOC, Format::Markdown);
@@ -3281,9 +2589,8 @@ mod tests {
         assert_eq!(pretty, serde_json::to_string(&app.result()).unwrap());
     }
 
-    /// Cells of line 3 carrying the selection or the cursor. The cursor sits
-    /// inside the selection and paints its own colour, so it counts as part of
-    /// it.
+    /// Cells of line 3 carrying the selection or the cursor. The cursor paints its own colour
+    /// but sits inside the selection.
     fn highlighted(app: &mut App) -> Vec<u16> {
         let buf = render_buf(app, 60, 16);
         (0..buf.area.width)
@@ -3296,15 +2603,6 @@ mod tests {
             .collect()
     }
 
-    /// Both found by running it in a real tty, both the same mistake: padding
-    /// has no style of its own, so it has to borrow one, and *which* byte it
-    /// borrows from is not something the renderer can work out locally.
-    ///
-    /// Taking the byte before it left the gap in front of a centred cell
-    /// wearing the pipe's style — a selected cell highlighted on its right half
-    /// only. Taking the byte after the content swept the closing gap into a
-    /// selection *inside* the cell, so annotating one word lit up the whole
-    /// column. Both gaps belong to the cell, and so anchor to its two ends.
     #[test]
     fn padding_is_highlighted_with_its_cell_and_only_with_its_cell() {
         let mut app = App::open("t.md".into(), TABLE_DOC, Format::Markdown);
@@ -3354,8 +2652,8 @@ mod tests {
         assert!(raw.contains("| 1 | short | y |"), "{raw}");
     }
 
-    /// Found by running it: the overlay is inset, so the markers landed in the
-    /// strip of source still visible beside it — a `›` with no line attached.
+    /// The overlay is inset, so markers under it would land in the strip of source still visible
+    /// beside it.
     #[test]
     fn peek_suppresses_the_truncation_markers_underneath_it() {
         let mut app = App::open("long.md".into(), &long_doc(), Format::Markdown);
@@ -3396,8 +2694,7 @@ mod tests {
         render(&mut app, 60, 12);
     }
 
-    /// The editor advertises `C-j newline`, and the pane used to render a
-    /// two-line comment as `onetwo`.
+    /// The editor advertises `C-j` newline, so the pane must show the break.
     #[test]
     fn a_multi_line_comment_keeps_its_break_visible_in_the_pane() {
         let mut app = App::open("PLAN.md".into(), DOC, Format::Markdown);
@@ -3435,11 +2732,8 @@ mod tests {
         }
     }
 
-    // ---- geometry that changes under a live anchor ---------------------------
-
-    /// Render with an anchor the caller keeps, the way `main` keeps one across
-    /// frames — `render` starts every frame from a fresh one and so can never
-    /// see an anchor outlive the width it was made at.
+    /// Render with an anchor the caller keeps, as `main` does across frames. `render` starts
+    /// every frame from a fresh anchor, so it never sees one outlive the width it was made at.
     fn render_kept(app: &mut App, scroll: &mut Anchor, w: u16, h: u16) -> ratatui::buffer::Buffer {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| draw(f, app, scroll)).unwrap();
@@ -3456,12 +2750,8 @@ mod tests {
         Some((a.parse().ok()?, b.parse().ok()?, total.parse().ok()?))
     }
 
-    /// Measured before the fix: 80 `C-n` into a 1,500-column line at width 30
-    /// left the anchor on that line's row 74. Widened to 200 the line takes
-    /// eight rows, the anchor kept 74, and the frame skipped the line outright
-    /// with `rows 75-58/58` on the border and the thumb on the floor. Every
-    /// existing test renders from a fresh `Anchor::default()`, which is why none
-    /// of them could meet an anchor made at another width.
+    /// An anchor made at one width can point past its line's rows at another. Every other test
+    /// renders from a fresh `Anchor`, so none of them could meet a stale one.
     #[test]
     fn widening_the_pane_never_leaves_the_anchor_below_its_line() {
         let src =
@@ -3471,9 +2761,7 @@ mod tests {
                 let mut app = App::open("r.txt".into(), &src, Format::Plain);
                 let mut scroll = Anchor::default();
                 render_kept(&mut app, &mut scroll, narrow, 16);
-                // Off the end of line 1 by a couple of rows, so the anchor is
-                // still deep inside it but the cursor is not: a cursor on line
-                // 1 is above the stale anchor and drags it back by itself.
+                // Off the end of line 1 by a couple of rows: the anchor stays inside it while the cursor does not, so the cursor alone cannot pull the anchor back.
                 while app.cursor.line < 3 {
                     app.move_row(1);
                     render_kept(&mut app, &mut scroll, narrow, 16);
@@ -3498,23 +2786,13 @@ mod tests {
         }
     }
 
-    /// Bytes `wrap_line` was handed while `f` ran.
     fn bytes_wrapped(f: impl FnOnce()) -> usize {
         let before = crate::wrap::WRAPPED_BYTES.with(std::cell::Cell::get);
         f();
         crate::wrap::WRAPPED_BYTES.with(std::cell::Cell::get) - before
     }
 
-    /// Every row stepped inside a wrapped line used to re-wrap the whole line:
-    /// `step_row` asks `row_count`, which asked `line_rows`, which ran
-    /// `wrap_line` from byte 0. `keep_cursor_visible` takes up to a viewport of
-    /// those steps per frame, so a `C-n` inside a 1 MB line cost ~146 ms and
-    /// inside a 5 MB line ~830 ms in a release build. Bytes wrapped is the
-    /// timing-free measure: a keypress inside the line should cost at most one
-    /// wrap of it, not one per row walked.
-    ///
-    /// No existing test could see it: every one of them is about *what* the
-    /// rows are, and the rows were always right — only their price was wrong.
+    /// Stepping by row inside a wrapped line must not re-wrap the whole line each step. Bytes wrapped is the timing-free measure: one keypress inside the line should cost at most one wrap of it.
     #[test]
     fn moving_inside_a_long_line_does_not_rewrap_it_per_row() {
         let line = "word ".repeat(40_000);
@@ -3551,9 +2829,6 @@ mod tests {
         }
     }
 
-    // ---- control characters ------------------------------------------------
-
-    /// The cell under the cursor, if any cell carries the cursor style.
     fn cursor_cell(buf: &ratatui::buffer::Buffer) -> Option<String> {
         (0..buf.area.height).find_map(|y| {
             (0..buf.area.width)
@@ -3562,16 +2837,7 @@ mod tests {
         })
     }
 
-    /// ratatui drops any grapheme holding a control character, so the cursor
-    /// on a BEL or an ESC used to be drawn nowhere at all — `has_cursor` came
-    /// back false with the cursor sitting on a real byte of the file. A bidi
-    /// override was not dropped but *obeyed*, reordering the row. Each now
-    /// draws as a placeholder of its own byte length, and the cursor lands on
-    /// it.
-    ///
-    /// No existing test put a control character other than a tab in a line:
-    /// `tabs_render_as_one_space_each` was written for the one control a
-    /// markdown file is expected to contain.
+    /// ratatui drops graphemes holding a control character and obeys bidi overrides, so control characters draw as placeholders of their own byte length, and the cursor must land on the placeholder.
     #[test]
     fn the_cursor_is_visible_on_every_kind_of_control_character() {
         for (c, shown) in [
@@ -3607,10 +2873,8 @@ mod tests {
         }
     }
 
-    /// Raw mode's `›` says "this line runs past the edge". A line of eleven
-    /// `x` and a BEL is twelve bytes in a twelve-cell body and fits; it used to
-    /// be *drawn* as eleven cells but *measured* as twelve, so twelve `x` and a
-    /// BEL got a marker over an `x` that was the last thing on the line.
+    /// Raw mode's `›` means the line runs past the edge. A control character must be drawn in
+    /// the cell it is measured in, or a line that fits gets a marker.
     #[test]
     fn a_control_character_is_drawn_in_the_cell_it_is_measured_in() {
         // Gutter 6 + borders 2: the body is 12 cells.
@@ -3628,9 +2892,8 @@ mod tests {
         assert!(screen.contains("xxxxxxxxxxx›│"), "{screen}");
     }
 
-    /// Table padding is computed from the cells' widths. A BEL counted one cell
-    /// there and zero on screen, so its row came out one column short and every
-    /// pipe after it sat left of the pipes above and below.
+    /// Table padding uses measured widths, so a control character must count as the cell it is
+    /// drawn in.
     #[test]
     fn a_control_character_does_not_misalign_its_table_row() {
         let src = "| a | b |\n|---|---|\n| x\x07y | z |\n| long cell | q |\n| r\u{85}s | w |\n| m\u{202e}n | v |\n";
@@ -3657,9 +2920,7 @@ mod tests {
         }
     }
 
-    /// Measured before the fix: twelve `✔\u{FE0F}` in a six-cell body were
-    /// packed as if each took one cell, and the screen showed four check marks
-    /// of the twelve. Counted here off the rendered cells at several widths.
+    /// Each emoji sequence is one cluster, and a wrapped run of them must keep every one.
     #[test]
     fn every_emoji_sequence_of_a_wrapped_line_reaches_the_screen() {
         for unit in ["✔\u{FE0F}", "1\u{FE0F}\u{20E3}"] {
@@ -3679,10 +2940,6 @@ mod tests {
         }
     }
 
-    /// The cursor mark covered one `char`, so on `✔\u{FE0F}` it styled the
-    /// check mark alone and left the selector to the next span. ratatui
-    /// segments each span on its own, so the cluster was cut in two: the
-    /// cursor cell drew a one-cell `✔` and the row came out a cell short.
     #[test]
     fn the_cursor_covers_the_whole_emoji_sequence_it_sits_on() {
         for unit in ["✔\u{FE0F}", "1\u{FE0F}\u{20E3}", "e\u{301}"] {
@@ -3707,21 +2964,15 @@ mod tests {
         }
     }
 
-    /// A wide character that cannot be drawn in its row is dropped by ratatui,
-    /// and the row's `›` is all that is left of it. When the cursor is on that
-    /// character the marker has to carry the cursor, or there is no cursor on
-    /// screen at all. Two shapes reach this:
+    /// A wide character that ratatui cannot draw in its row is dropped, leaving only the row's
+    /// `›`. If the cursor is on it, the marker must carry the cursor. Two shapes:
     ///
-    /// - a body one cell wide, where `wrap_line` gives each wide character a
-    ///   row of its own and every such row overflows — the cursor is at the
-    ///   row's column 0, and the old test, "cells before the cursor reach the
-    ///   edge", is never true at column 0;
-    /// - raw mode, a wide character straddling the last column: the cells
-    ///   before it are one short of the edge, so it did not count as past it,
-    ///   but it does not fit whole and so is not drawn either.
+    /// - a one-cell body: `wrap_line` gives each wide character a row of its own, and a cursor
+    ///   at column 0 is never "past the edge" by the cells-before test;
+    /// - raw mode, a wide character straddling the last column: it does not fit whole, so it is
+    ///   not drawn, though it is not past the edge.
     ///
-    /// The overflow tests all used one-cell characters, where "starts at the
-    /// edge" and "does not fit" are the same condition.
+    /// The other overflow tests use one-cell characters, where the two conditions coincide.
     #[test]
     fn the_cursor_on_a_wide_character_that_does_not_fit_is_still_on_screen() {
         for pretty in [true, false] {
@@ -3750,18 +3001,13 @@ mod tests {
         }
     }
 
-    // ---- the footer's status field -----------------------------------------
-
     fn footer_row(buf: &ratatui::buffer::Buffer) -> String {
         let y = buf.area.height - 1;
         (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
     }
 
-    /// The two selection toggles set a status longer than the 27 cells the
-    /// field had, so it was cut to `block selection — J/K to ext` at every
-    /// width — the one hint that says how to use the mode just entered. Both
-    /// strings now fit the field, and the field grows into what the chosen
-    /// rung leaves unused.
+    /// The selection statuses are longer than the field's default width. They must reach the
+    /// footer whole.
     #[test]
     fn the_selection_status_reaches_the_footer_whole() {
         for (toggle, want) in [
@@ -3778,9 +3024,8 @@ mod tests {
         }
     }
 
-    /// A status longer than the field uses the columns the rung does not, and
-    /// says so with `…` when even that is not enough — never a silent cut, and
-    /// never at the cost of a rung.
+    /// A status longer than the field uses the columns the rung leaves free, and marks a cut
+    /// with `…` when even that is not enough. Never a silent cut, never at the cost of a rung.
     #[test]
     fn a_long_status_grows_into_spare_columns_and_marks_a_cut() {
         let long = "paragraph L12345:1000-2000 plus a tail";
@@ -3814,13 +3059,8 @@ mod tests {
         assert_eq!(ellipsize("abc", 0), "");
     }
 
-    /// A two-block selection's kind is `list-item..list-item`, twenty
-    /// characters in a column padded to fourteen with nothing after it, so the
-    /// pane read `list-item..list-itemmerge these bullets`. Each column now
-    /// ends in a space of its own, and an over-long kind is cut with `…`.
-    ///
-    /// No existing test annotated a multi-block selection and then looked at
-    /// the pane: the pane tests all annotate single paragraphs.
+    /// Each column ends in a space, and an over-long block kind is cut with `…`, so the kind and
+    /// the comment never run together.
     #[test]
     fn the_annotation_columns_never_run_into_the_comment() {
         let src = "- one\n- two\n\nL1234 is far away\n";
@@ -3844,19 +3084,14 @@ mod tests {
         }
     }
 
-    /// Source content rows on screen: the rows between the source pane's two
-    /// borders.
     fn source_rows(buf: &ratatui::buffer::Buffer) -> u16 {
         (1..buf.area.height)
             .find(|&y| buf[(0, y)].symbol() == "└")
             .map_or(0, |y| y - 1)
     }
 
-    /// The pane was a fixed six rows. At ten rows of terminal that left the
-    /// source — what is being reviewed — one content row, under a pane
-    /// spending four on a one-line hint. Before, `source_rows` was 1
-    /// at h=10 and 2 at h=11; the tests all rendered at 24 rows, where six
-    /// rows of pane cost nothing anyone looked at.
+    /// Short terminals give their rows to the source: the annotations pane is dropped and the
+    /// source keeps `h - 3` rows.
     #[test]
     fn a_short_terminal_gives_its_rows_to_the_source_not_the_annotations() {
         for h in [6u16, 8, 10, 11] {
@@ -3868,8 +3103,7 @@ mod tests {
         }
     }
 
-    /// Above the cut-off the pane is as tall as what it lists, up to the four
-    /// rows it always had — so the `5-8/8` window is unchanged.
+    /// The pane is as tall as its list, up to four rows, so the `5-8/8` window holds.
     #[test]
     fn the_annotations_pane_is_as_tall_as_its_list_up_to_four_rows() {
         for h in [12u16, 16, 24] {
@@ -3889,9 +3123,8 @@ mod tests {
         }
     }
 
-    /// The title said `1 annotations` after the first comment — and `1 lines`
-    /// and `1 units` on a one-line file. Every title test used `DOC`, which
-    /// has six lines, four units and no annotations: all plural.
+    /// Singular forms: the title must say `1 annotation`, `1 line` and `1 unit`. No other title
+    /// test has a one-line file or a count of one.
     #[test]
     fn the_title_counts_one_of_a_thing_in_the_singular() {
         let mut app = App::open("one.md".into(), "just one line\n", Format::Markdown);
