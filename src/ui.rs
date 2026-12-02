@@ -250,6 +250,7 @@ fn line_marks(
     cur_style: Style,
 ) -> Vec<(usize, usize, Style)> {
     let mut marks: Vec<(usize, usize, Style)> = app
+        .doc()
         .marks
         .get(lineno - 1)
         .map(|row| {
@@ -308,7 +309,7 @@ fn draw_source(f: &mut Frame, area: Rect, app: &mut App, scroll: &mut Anchor) {
     // The gutter is its own column. Nothing that happens to the body — running
     // off the edge, or one day scrolling sideways — can push the line number,
     // the annotation dot or the selection bar off the screen with it.
-    let lineno_w = app.lines.len().to_string().len().max(LINENO_MIN);
+    let lineno_w = app.doc().lines.len().to_string().len().max(LINENO_MIN);
     let gutter_w = u16::try_from(lineno_w + 2)
         .unwrap_or(6)
         .min(inner.width.saturating_sub(1));
@@ -340,7 +341,7 @@ fn draw_source(f: &mut Frame, area: Rect, app: &mut App, scroll: &mut Anchor) {
 
     let mut lineno = scroll.line;
     let mut idx = 0usize;
-    while idx < viewport && lineno <= app.lines.len() {
+    while idx < viewport && lineno <= app.doc().lines.len() {
         // One space per tab, not a tab stop. ratatui drops control characters
         // outright, so a tab used to vanish and shift every column after it left
         // by one. A single space is one byte for one cell, which keeps the byte
@@ -350,7 +351,7 @@ fn draw_source(f: &mut Frame, area: Rect, app: &mut App, scroll: &mut Anchor) {
         // same reason; see `wrap::placeholder`.
         let text = app.display_line(lineno);
         let on_cursor_line = lineno == app.cursor.line;
-        let in_current = current.is_some_and(|c| app.blocks[c].contains_line(lineno));
+        let in_current = current.is_some_and(|c| app.doc().blocks[c].contains_line(lineno));
         let selected_here = app.line_selected(lineno);
         let n = app.annotations_on(lineno);
         let open_question = app.open_question_on(lineno);
@@ -773,8 +774,8 @@ fn source_title(app: &App, width: u16) -> String {
         sel,
         app.cursor.line,
         app.cursor.col,
-        counted(app.lines.len(), "line"),
-        counted(app.blocks.len(), "unit"),
+        counted(app.doc().lines.len(), "line"),
+        counted(app.doc().blocks.len(), "unit"),
         counted(app.annotations.len(), "annotation"),
     );
     // Two of the three are the border corners, the third is the pad space that
@@ -1612,7 +1613,7 @@ mod tests {
         let long = "/tmp/claude-1000/-home-markus-Stuff-2026-07-27-scratch-marginal/\
                     7d415313-bed3-412e-8fed-f0dd60064d/scratchpad/review.md";
         let mut app = App::open(long.into(), DOC, Format::Markdown);
-        app.label = Some("assistant-message".into());
+        app = app.with_label(Some("assistant-message".into()));
         let screen = render(&mut app, 95, 24);
         assert!(screen.contains("assistant-message"), "{screen}");
         assert!(!screen.contains("scratchpad"), "{screen}");
@@ -2593,7 +2594,7 @@ mod tests {
     fn the_track_shows_the_steps_of_a_plan_below_the_screen() {
         let src = format!("{}1. first\n2. second\n", "filler\n\n".repeat(200));
         let mut app = App::open("r.md".into(), &src, Format::Markdown);
-        assert_eq!(app.steps.len(), 2);
+        assert_eq!(app.doc().steps.len(), 2);
         let buf = render_buf(&mut app, 40, 24);
         let marks = track_marks_on(&buf);
         assert!(!marks.is_empty(), "the steps must reach the track");
@@ -2747,7 +2748,7 @@ mod tests {
     /// `source_title` shortens the path and nothing else.
     fn narrowest_usable_width() -> u16 {
         let mut bare = App::open("x.md".into(), DOC, Format::Markdown);
-        bare.label = Some(String::new());
+        bare = bare.with_label(Some(String::new()));
         let fixed = cells_claimed(&source_title(&bare, u16::MAX));
         u16::try_from(fixed + 2).unwrap()
     }
@@ -2794,7 +2795,7 @@ mod tests {
             let mut checked = 0usize;
             for w in narrowest_usable_width()..=160 {
                 let mut app = App::open("x.md".into(), DOC, Format::Markdown);
-                app.label = Some(name.into());
+                app = app.with_label(Some(name.into()));
                 let title = source_title(&app, w);
                 let slot = usize::from(w) - 2;
                 assert!(

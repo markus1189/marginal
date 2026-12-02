@@ -489,7 +489,7 @@ fn main() -> ExitCode {
     }
 
     let mut app = App::open(args.file.clone(), &src, format);
-    app.label = args.label;
+    app = app.with_label(args.label);
     app.pretty = args.pretty;
     let end = match run(&mut app, args.result.as_deref()) {
         Ok(end) => end,
