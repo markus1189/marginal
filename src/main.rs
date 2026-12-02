@@ -1,10 +1,3 @@
-//! marginal — POC: open a document, navigate by block, annotate ranges.
-//!
-//! Usage:
-//!   marginal FILE.md [--result PATH]
-//!   marginal --format plain FILE.tex   (any text file, paragraph-wise)
-//!   marginal --dump-blocks FILE.md     (headless; prints the block table)
-
 mod app;
 mod blocks;
 mod editor;
@@ -42,12 +35,7 @@ struct Args {
     pretty: bool,
 }
 
-/// Argv as UTF-8, or the argument that is not.
-///
-/// `std::env::args()` unwraps each argument and panics on one that is not valid
-/// UTF-8, which exits 101 with a panic message where the documented contract is
-/// 0, 1 or 2. Linux filenames are arbitrary byte strings, so an ordinary shell
-/// glob over a directory holding a Latin-1 name is enough to reach it.
+/// `std::env::args()` panics on a non-UTF-8 argument (exit 101, where the contract is 0, 1 or 2). Linux filenames are arbitrary bytes, so a shell glob can produce one.
 fn argv_utf8(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Vec<String>, String> {
     args.map(|a| {
         a.into_string()
@@ -56,17 +44,9 @@ fn argv_utf8(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Vec<Strin
     .collect()
 }
 
-/// The value of a flag that takes one. A flag consuming the next token
-/// unconditionally silently ate a following flag as its value: `--result
-/// --label out.json f.md` wrote the whole review to a file named `--label`, and
-/// `--label --result o.json` swallowed the result path so nothing was saved at
-/// all. The `starts_with('-')` guard in the match only ever saw tokens that
-/// reached it, and `ok_or` fired only when the flag was the very last argument.
-///
-/// The guard is a refusal, not a rule about what a value may contain: the
-/// `flag=value` spelling takes whatever it is given, and the message points at
-/// it — a label is free text, and `-WIP` is a perfectly ordinary thing to call
-/// one.
+/// A flag never takes another flag as its value: `--result --label o.json` must be
+/// an error, not a file named `--label`. `flag=value` takes anything verbatim, which
+/// is the spelling for a value that starts with a dash, such as a label `-WIP`.
 fn value(next: Option<String>, flag: &str, needs: &str) -> Result<String, String> {
     match next {
         None => Err(format!("{flag} needs {needs}")),
@@ -77,26 +57,15 @@ fn value(next: Option<String>, flag: &str, needs: &str) -> Result<String, String
     }
 }
 
-/// `Ok(None)` means help was asked for, which is not a failure.
-///
-/// Argv arrives as a parameter rather than being read here, because the bug
-/// this guards against lives in the *wiring* and nothing else: `argv_utf8` had
-/// a test from the day the panic was fixed, and putting `std::env::args()` back
-/// on the line below still left the suite green with the panic restored. There
-/// is now no argv this function can read except the one it is given, so the
-/// test and `main` walk the same path.
-///
-/// Decoding is the first thing that happens, before a single flag is looked at,
-/// so an undecodable argument is an error whatever else is on the command
-/// line — `--help` included. See README's exit codes.
+/// `Ok(None)` means help was asked for. Argv is a parameter so the tests walk the same
+/// path as `main`. Decoding happens before any flag is read, so an undecodable argument
+/// is an error even alongside `--help`.
 fn parse_args(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Option<Args>, String> {
     parse_argv(argv_utf8(argv)?)
 }
 
-/// A `--format` value, or an error naming what would have worked. Unlike
-/// `--label`, this flag has a closed set of values, so a typo is worth catching
-/// before the session rather than after it — opening a `.tex` file through the
-/// markdown parser is quiet, and every unit in it is wrong.
+/// A closed set of values, so a typo is refused here. An unknown name would otherwise
+/// open the file with the wrong backend, quietly.
 fn named_format(name: &str) -> Result<Format, String> {
     Format::from_name(name).ok_or_else(|| {
         format!(
@@ -113,24 +82,8 @@ fn parse_argv(argv: Vec<String>) -> Result<Option<Args>, String> {
     let mut format = None;
     let mut dump = false;
     let mut pretty = true;
-    // Two escape hatches, because a value that starts with a dash was otherwise
-    // not expressible at all and the refusal blamed the wrong token.
-    //
-    // `--` ends the flags: everything after it is the FILE, however it is
-    // spelled. It used to reach the unknown-flag arm, so nothing is being taken
-    // away. Only the first one is the marker — a second `--` is by then an
-    // ordinary operand, the same as under every getopt.
-    //
-    // `--flag=VALUE` is a spelling of `--flag VALUE` and nothing more: the value
-    // is taken verbatim, dashes, `=` signs, empty and all, so `--label=-WIP`
-    // says what no pair of tokens could. `--result=o.json` used to be reported
-    // as `unknown flag: --result=o.json`, which named the flag *and* the value
-    // and blamed both. An `=` after any other flag is still an unknown flag:
-    // `--raw=1` and `--=x` are typos, not requests.
-    //
-    // One operand, and a second is refused rather than silently winning: `a.md
-    // b.md` used to open `b.md` without a word, so a glob that matched two files
-    // reviewed whichever sorted last and filed the verdict under that name.
+    // `--` ends the flags; only the first one counts. An `=` after a flag that takes no
+    // value is still an unknown flag.
     let mut ended = false;
     let mut it = argv.into_iter();
     let mut operand = |a: String| match file.replace(a) {
@@ -178,14 +131,9 @@ fn parse_argv(argv: Vec<String>) -> Result<Option<Args>, String> {
     }))
 }
 
-/// Where a write to `path` would actually land: `path` itself, or — when it is
-/// a symlink — the far end of the chain it points at, which is the file
-/// `fs::write` would create or overwrite. Only the last component is followed
-/// here; a symlinked *directory* in the middle is the kernel's business and
-/// `open` resolves it either way.
-///
-/// The hop limit is the kernel's own, so a symlink cycle ends up reported by
-/// the `open` in `preflight` (as `ELOOP`) rather than spun on here.
+/// The file `fs::write` would touch: `path`, or the far end of its symlink chain. Only the
+/// last component is followed. A cycle exhausts the 40-hop cap and `preflight`'s open
+/// reports it as `ELOOP`.
 fn write_target(path: &std::path::Path) -> std::path::PathBuf {
     let mut p = path.to_path_buf();
     for _ in 0..40 {
@@ -201,50 +149,21 @@ fn write_target(path: &std::path::Path) -> std::path::PathBuf {
     p
 }
 
-/// Can `path` be written? Asked *before* the session rather than after it: a
-/// bad `--result` used to surface only on exit, by which point the reviewer had
-/// done all the work and there was nowhere left to put it.
+/// Can `path` be written? Asked before the session, so an unwritable `--result` fails now
+/// rather than after the review is done.
 ///
-/// The question is asked without creating anything at `path` and without
-/// removing anything at all, which is the part the first version got wrong
-/// twice over:
-///
-/// * `exists()` follows symlinks, so a **dangling** `--result` link read as
-///   absent. `create(true)` then made the file the link pointed at, and
-///   `remove_file(path)` unlinked the link. One run deleted the indirection a
-///   shared result path exists to provide *and* left behind the zero-byte file
-///   the removal was there to prevent — both invariants, in one command.
-/// * Sampling "did it exist?" and opening afterwards is a window another writer
-///   can step into: the file it created in between was opened intact (no
-///   truncate) and then unlinked as if this process had made it. Rare in
-///   practice — the launcher hands out a fresh `mktemp -d` — but it is somebody
-///   else's file being deleted.
-///
-/// So: what is already there is opened for writing and left exactly as it is,
-/// and the directory is answered for by a probe file of this process's own.
-/// Nothing that pre-flight did not create is ever opened for creation or
-/// removed, at any interleaving. A pre-flight still leaves no result file
-/// behind, so it cannot make a session that never ran look like one that did.
-///
-/// The directory is asked even when the file exists, because the result is
-/// written by `write_atomic` — a temporary file beside the target, renamed over
-/// it — so a writable file in a directory that takes no new file is a result
-/// that cannot be saved. An existing file must still be writable itself: the
-/// rename would replace a read-only one, and pre-flight refused those before.
+/// Creates and removes nothing at `path`, so a dangling symlink stays dangling. The directory
+/// is probed with a file of our own, because `write_atomic` renames a temporary file beside
+/// the target.
 fn preflight(path: &str) -> io::Result<()> {
     let target = write_target(std::path::Path::new(path));
 
-    // No `create`, no `truncate`: an existing result file survives the question
-    // untouched, and a symlink is followed rather than replaced.
     let absent = match std::fs::OpenOptions::new().write(true).open(&target) {
         Ok(_) => None,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Some(e),
         Err(e) => return Err(e),
     };
 
-    // The real question is whether the directory takes a new file. `""`, `/`
-    // and `..` name no file to create, and for those the open's own error is
-    // already the answer.
     let Some(dir) = containing_dir(&target) else {
         return Err(absent.unwrap_or_else(|| io::Error::other("names no file")));
     };
@@ -279,16 +198,9 @@ fn containing_dir(target: &std::path::Path) -> Option<&std::path::Path> {
 
 /// Replace the file `path` resolves to with `contents`, all or nothing.
 ///
-/// `fs::write` truncates first and writes second, so a process killed between
-/// the two — or a disk that fills half-way — left an empty or torn result file,
-/// which a launcher then reads as a verdict or fails to parse. Written to a
-/// temporary file beside the target instead, flushed to disk, and renamed over
-/// it: a reader sees the old file or the new one, never a mix.
-///
-/// The target is the far end of any symlink chain (`write_target`), so the
-/// rename replaces the file a link points at and the link survives — the same
-/// indirection `preflight` is careful to keep. An existing file's permissions
-/// carry over to its replacement.
+/// `fs::write` truncates before it writes, so a kill or full disk mid-write leaves a torn result
+/// that a launcher would read as a verdict. Renaming a temporary file over the far end of the
+/// symlink chain leaves a reader the old file or the new one, and keeps the links.
 fn write_atomic(path: &str, contents: &str) -> io::Result<()> {
     use io::Write as _;
     let target = write_target(std::path::Path::new(path));
@@ -307,8 +219,7 @@ fn write_atomic(path: &str, contents: &str) -> io::Result<()> {
             .open(&tmp)
     };
     let write = || -> io::Result<()> {
-        // The name carries this pid, so one already there is a leftover of an
-        // earlier process that had the same pid and was killed mid-write.
+        // The name carries this pid, so one already there is a leftover from a killed process.
         let mut f = match create() {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 std::fs::remove_file(&tmp)?;
@@ -330,14 +241,8 @@ fn write_atomic(path: &str, contents: &str) -> io::Result<()> {
     written
 }
 
-/// The result file as written: the review, and whether the session it came
-/// from is over.
-///
-/// `final` is what separates a verdict from a snapshot. The file is rewritten
-/// after every change to the annotations while the session runs, with `final:
-/// false`, so a session that is killed outright still leaves every committed
-/// annotation behind; only the write in `finish` after the human quits says
-/// `true`. See README, "The result file".
+/// `final` separates a verdict from a snapshot: only the write after the human quits says `true`.
+/// The rest keep the annotations on disk if the session is killed outright.
 #[derive(serde::Serialize)]
 struct Saved {
     #[serde(flatten)]
@@ -354,14 +259,8 @@ fn result_json(app: &App, done: bool) -> String {
     serde_json::to_string_pretty(&saved).expect("an Outcome always serialises")
 }
 
-/// Keeps the result file in step with the annotations while the session runs.
-///
-/// Every event is followed by a snapshot, and the snapshot is written only when
-/// it differs from the last one written — which, since nothing else in the
-/// result moves, means after an annotation was added, removed or changed.
-/// Before the first change nothing is written at all, so a session killed
-/// before anyone commented still leaves no file, and "no file, no verdict"
-/// holds for it exactly as before.
+/// Keeps the result file in step with the annotations. Writes only when the snapshot changed,
+/// so an untouched session leaves no file.
 struct Autosave<'a> {
     path: Option<&'a str>,
     last: String,
@@ -379,9 +278,7 @@ impl<'a> Autosave<'a> {
         if now == self.last {
             return;
         }
-        // Not fatal: the write in `finish` is tried regardless, and the
-        // feedback on stdout is the rescue if that fails too. But the human
-        // should know their work is not reaching the disk.
+        // Not fatal: `finish` retries, and stdout is the rescue if that fails too.
         match write_atomic(path, &now) {
             Ok(()) => self.last = now,
             Err(e) => app.status = format!("autosave failed: {e}"),
@@ -391,15 +288,9 @@ impl<'a> Autosave<'a> {
 
 /// Would writing the result to `result` overwrite the document under review?
 ///
-/// Asked of the file a write would land on — through the same symlink chain
-/// `preflight` follows — and answered by device and inode, so a hard link, a
-/// `./` prefix or a symlink to the document is caught as surely as the same
-/// spelling twice. `marginal --result victim.md victim.md` used to replace the
-/// document with its own review JSON on exit, and the review was the only thing
-/// left that quoted it.
-///
-/// A target that does not exist yet cannot be the document; anything else this
-/// cannot stat is left for `preflight` to report.
+/// Compared by device and inode of the file the write would land on, so a hard link, a `./`
+/// spelling or a symlink to the document is caught. A target that does not exist yet cannot
+/// be the document. Anything this cannot stat is left for `preflight` to report.
 #[cfg(unix)]
 fn clobbers_input(input: &str, result: &str) -> bool {
     use std::os::unix::fs::MetadataExt as _;
@@ -499,9 +390,8 @@ fn main() -> ExitCode {
         }
     };
 
-    // `finish` is the last thing standing between the annotations and the
-    // void, so it gets the same guard as the loop: a panic in it is exit 2,
-    // with the autosaved snapshot still on disk, rather than 101.
+    // `finish` is the last thing standing between the annotations and the void: a panic in
+    // it exits 2 with the autosave on disk, not 101.
     let (feedback, code) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         finish(&app, args.result.as_deref(), &end)
     }))
@@ -516,31 +406,18 @@ fn main() -> ExitCode {
     ExitCode::from(code)
 }
 
-/// A line on stderr that cannot fail. `eprintln!` panics when the write does,
-/// and once the terminal has hung up it does — so every word said after the
-/// session goes through here instead.
+/// A stderr line that cannot panic: `eprintln!` does, once the terminal has hung up.
 fn say(msg: &str) {
     use io::Write as _;
     let _ = writeln!(io::stderr(), "marginal: {msg}");
 }
 
-/// Everything after the last keypress: write the result file if one was asked
-/// for, then say what belongs on stdout and what the exit code is.
+/// Writes the result file if one was asked for, then returns what belongs on stdout and the
+/// exit code instead of printing them. Returning is the point: a failed write must still hand
+/// back the markdown, the only copy of the annotations.
 ///
-/// Returning the feedback rather than printing it is the whole point of the
-/// split. The failed-write path is the one where the markdown *is* the review —
-/// the annotations have no other copy left — and an early `return` here once
-/// took a whole session with it. That regression was fixed with no test, because
-/// the only seam was `main`, which needs a terminal to reach. This is the seam:
-/// exit code and rescued text come back together, both assertable, and the
-/// caller cannot print one without the other.
-///
-/// Every ending goes through here, not just a quit — a signal, a terminal that
-/// failed or went away, a panic in the loop. Those used to `return` from `main`
-/// with exit 2 and nothing written, which is the same early return the
-/// paragraph above describes, reached by a different door. Only a quit is the
-/// human's verdict, so only a quit writes `final: true` and grades 0/1; the
-/// rest write what there is with `final: false` and exit 2.
+/// Every ending comes through here. Only a quit is the human's verdict (`final: true`, exit
+/// 0 or 1); every other ending writes `final: false` and exits 2.
 fn finish(app: &App, result: Option<&str>, end: &End) -> (String, u8) {
     if matches!(end, End::Aborted) {
         return (String::new(), abandon(result));
@@ -557,8 +434,6 @@ fn finish(app: &App, result: Option<&str>, end: &End) -> (String, u8) {
     }
 
     let feedback = app.feedback_markdown();
-    // 2 for a failed write, but the markdown still travels with it, because
-    // that is exactly when it is the last copy of the annotations.
     let code = if failed || !end.is_quit() {
         2
     } else {
@@ -567,10 +442,8 @@ fn finish(app: &App, result: Option<&str>, end: &End) -> (String, u8) {
     (feedback, code)
 }
 
-/// The ending for `Q`. The autosave may already have left a `final: false`
-/// snapshot, which launchers hand back as an interrupted review — exactly what
-/// an abort must not do — so it is removed. Exit 2 and no file is the existing
-/// "no verdict" contract; an empty `final: true` would read as approval.
+/// The ending for `Q`. Removes the autosave: no file is the "no verdict" contract, and an
+/// empty `final: true` would read as approval.
 fn abandon(result: Option<&str>) -> u8 {
     if let Some(path) = result {
         match std::fs::remove_file(path) {
@@ -583,19 +456,15 @@ fn abandon(result: Option<&str>) -> u8 {
     2
 }
 
-/// How often the loop looks up from waiting for input: to notice a signal, and
-/// a terminal that is no longer there. Idle ticks draw nothing.
+/// How often the loop wakes without input, to notice a signal or a terminal that has gone.
 const TICK: Duration = Duration::from_millis(200);
 
-/// How a session ended. Only `Quit` is the human's own.
 #[derive(Debug)]
 enum End {
     Quit,
     /// `Q`: the human's own, and deliberately not a verdict.
     Aborted,
-    /// SIGTERM, SIGHUP or SIGINT, by number.
     Signal(usize),
-    /// A draw or a read failed, or the terminal hung up.
     Failed(io::Error),
     Panicked,
 }
@@ -638,12 +507,9 @@ fn signal_name(n: usize) -> String {
     }
 }
 
-/// Turn the stop signals into a number in `stop` rather than a death.
-///
-/// Each of them used to kill the process with its default action: the
-/// annotations went with it, and SIGTERM left the terminal raw and on the
-/// alternate screen. signal-hook's flag handlers only store an atomic — the one
-/// thing a signal handler can soundly do — and the loop reads it every `TICK`.
+/// Records a stop signal in `stop` instead of letting its default action kill the process,
+/// which would lose the annotations and leave the terminal raw. The handler only stores an
+/// atomic, the one thing a signal handler can soundly do; the loop reads it every `TICK`.
 fn catch_stop_signals(stop: &Arc<AtomicUsize>) -> io::Result<()> {
     for sig in STOP_SIGNALS {
         let n = usize::try_from(sig).map_err(io::Error::other)?;
@@ -652,25 +518,18 @@ fn catch_stop_signals(stop: &Arc<AtomicUsize>) -> io::Result<()> {
     Ok(())
 }
 
-/// What the session loop needs from a terminal. A trait so the loop — every
-/// way a session can end — runs headless under `cargo test`.
+/// What the session loop needs from a terminal. A trait so the loop runs headless under `cargo test`.
 trait Screen {
     fn draw(&mut self, app: &mut App) -> io::Result<()>;
-    /// The next event, or `None` when `wait` passed without one.
     fn next(&mut self, wait: Duration) -> io::Result<Option<Event>>;
-    /// Is there still a terminal? Asked on every idle tick.
     fn alive(&self) -> bool;
 }
 
-/// The session: draw, wait, act, until something ends it. Never returns early
-/// with the review in memory — every way out is an `End` for `finish`.
+/// The session: draw, wait, act, until something ends it. Every way out is an `End` for
+/// `finish`; nothing returns early with the review in memory.
 ///
-/// A panic anywhere inside is caught and reported as `End::Panicked`, so it
-/// is exit 2 with the result written instead of exit 101 with it lost. The
-/// `AssertUnwindSafe` is sound in the sense that matters here: after a panic
-/// `app` may hold a half-finished edit, but every field is still a valid
-/// value, and all that is read from it afterwards is the annotation list —
-/// which is also already on disk as of the last completed event.
+/// A panic inside is caught as `End::Panicked`. `AssertUnwindSafe` is sound: only the annotation
+/// list is read afterwards, and it is already on disk.
 fn run_loop(
     app: &mut App,
     screen: &mut impl Screen,
@@ -721,36 +580,26 @@ fn run(app: &mut App, result: Option<&str>) -> io::Result<End> {
     let mut tty = Tty::open()?;
     let mut save = Autosave::new(app, result);
     let end = run_loop(app, &mut tty, &stop, &mut save);
-    // Restored before `finish` says a word, so what it prints lands on the
-    // normal screen rather than on an alternate one about to be discarded.
+    // Restored before `finish` prints, so its output lands on the normal screen.
     drop(tty);
     Ok(end)
 }
 
-/// The real terminal: raw mode, the alternate screen and bracketed paste for
-/// as long as this value lives, however the session ends.
+/// The real terminal: raw mode, the alternate screen and bracketed paste, for as long as this
+/// value lives, however the session ends.
 ///
-/// Bracketed paste because without it a terminal delivers a paste as the
-/// keystrokes that would type it, and the first newline in it is Enter: the
-/// comment committed half-way, and the rest of the clipboard ran as Normal-mode
-/// commands — `see:\nxx` committed `see:`, then `x`, `x` removed two
-/// annotations.
+/// Bracketed paste: without it the first newline in a paste is an Enter that commits the
+/// comment, and the rest runs as Normal-mode keys (`x` removes an annotation).
 ///
-/// Set up by hand rather than by `ratatui::init`, for one reason: every
-/// teardown step in ratatui ends in `eprintln!` on failure — `restore()`, its
-/// panic hook, and `Terminal`'s `Drop` showing the cursor — and `eprintln!`
-/// panics when stderr is a terminal that has hung up. That is exactly the
-/// terminal a hangup leaves behind, so the teardown here ignores every error,
-/// and the `Terminal` is never dropped (its only `Drop` work is the cursor,
-/// which `restore_tty` shows).
+/// Set up by hand, not with `ratatui::init`, whose teardown `eprintln!`s (see `say`). The
+/// `Terminal` is never dropped: its `Drop` only shows the cursor, which `restore_tty` does.
 struct Tty {
     terminal: std::mem::ManuallyDrop<ratatui::DefaultTerminal>,
     scroll: app::Anchor,
     events: mpsc::Receiver<io::Result<Event>>,
 }
 
-/// Undo everything `Tty::open` did, in an order that works from any state,
-/// ignoring every error: this runs on a dying terminal as often as a live one.
+/// Undoes everything `Tty::open` did, ignoring every error: this runs on a dying terminal as often as a live one.
 fn restore_tty() {
     use crossterm::{cursor::Show, event::DisableBracketedPaste, terminal::LeaveAlternateScreen};
     let _ = crossterm::terminal::disable_raw_mode();
@@ -765,9 +614,7 @@ fn restore_tty() {
 impl Tty {
     fn open() -> io::Result<Self> {
         use crossterm::{event::EnableBracketedPaste, terminal::EnterAlternateScreen};
-        // The panic message has to land on the normal screen, so the terminal
-        // is restored before the default hook prints it — the job ratatui's
-        // hook did, minus its `eprintln!`.
+        // Restore before the default hook prints, so a panic message lands on the normal screen.
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             restore_tty();
@@ -795,13 +642,10 @@ impl Drop for Tty {
 
 /// Terminal events, read on a thread of their own and handed over a channel.
 ///
-/// Not `event::poll` on the main thread, because crossterm's unix reader
-/// never returns once the terminal has hung up: a `read` of `Ok(0)` or `EIO`
-/// is retried in a loop that checks no timeout, so the process spun one core
-/// forever on a dead tty (measured: 200 ticks per 2 s, indefinitely, with
-/// SIGHUP ignored). Here the main thread waits on the channel with a timeout,
-/// so it always gets back control to notice the hangup and end the session —
-/// and the spinning reader dies with the process.
+/// Not `event::poll` on the main thread: crossterm's unix reader never returns once the terminal
+/// has hung up. It spins on `Ok(0)` or `EIO` with no timeout (measured: one core, indefinitely,
+/// with SIGHUP ignored). Here the main thread waits with a timeout, so it can notice the hangup;
+/// the spinning reader dies with the process.
 fn spawn_reader() -> mpsc::Receiver<io::Result<Event>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || loop {
@@ -830,9 +674,7 @@ impl Screen for Tty {
         }
     }
 
-    /// `isatty` asks the terminal driver (`TCGETS`), which answers `EIO` once
-    /// the terminal has hung up — the check that notices a dead tty whether or
-    /// not a SIGHUP ever reached this process.
+    /// `isatty` (`TCGETS`) fails with `EIO` once the terminal has hung up, whether or not a SIGHUP reached us.
     fn alive(&self) -> bool {
         io::IsTerminal::is_terminal(&io::stdout())
     }
@@ -848,9 +690,7 @@ fn handle_event(app: &mut App, ev: Event) {
     }
 }
 
-/// A paste is text for the comment editor and nothing else. Outside it there
-/// is no text to put it in, and replaying it as keys is the bug bracketed paste
-/// exists to prevent — so it is dropped whole, with a word on the status line.
+/// Text for the comment editor only. Elsewhere it is dropped with a status line, never replayed as keys.
 fn handle_paste(app: &mut App, s: &str) {
     match &app.mode {
         Mode::Input(_) => app.editor.paste(s),
@@ -862,16 +702,9 @@ fn handle_key(app: &mut App, k: KeyEvent) {
     let code = k.code;
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     let alt = k.modifiers.contains(KeyModifiers::ALT);
-    // Every modifier this program does not bind, tested at once rather than
-    // named one at a time. SHIFT is not a chord: crossterm sets it on every
-    // uppercase char, and `J`, `K`, `G`, `V` and `P` are real bindings. CONTROL
-    // is bound below, and a CONTROL chord keeps its meaning however much else is
-    // held down — `Esc` then `C-c` arrives as CONTROL|ALT, and that is precisely
-    // what someone types when they are trying to get out. What is left is ALT
-    // alone plus SUPER, HYPER and META: unreachable while ratatui pushes no
-    // Kitty enhancement flags, but a denylist of two bits let all three through
-    // to the unmodified bindings, so `Super-x` removed an annotation exactly as
-    // `M-x` did.
+    // Modifiers are tested as a set, so an unbound chord never reaches its unmodified key. SHIFT
+    // is not a chord: crossterm sets it on every uppercase char. A denylist of ALT and CONTROL let
+    // SUPER through. CONTROL keeps its meaning with other modifiers, since `Esc` then `C-c` is CONTROL|ALT.
     let unbound = !ctrl && !(k.modifiers - KeyModifiers::SHIFT).is_empty();
     let abort_armed = app.exit == Exit::Running { armed: true };
     if abort_armed {
@@ -879,7 +712,6 @@ fn handle_key(app: &mut App, k: KeyEvent) {
     }
 
     match &app.mode {
-        // Readline bindings, as bash has trained everyone to expect.
         Mode::Input(_) => {
             let e = &mut app.editor;
             match code {
@@ -889,7 +721,6 @@ fn handle_key(app: &mut App, k: KeyEvent) {
                 KeyCode::Esc => app.cancel_input(),
                 KeyCode::Char('c') if ctrl => app.cancel_input(),
 
-                // C-j inserts a newline; Enter is reserved for committing.
                 KeyCode::Char('j') if ctrl => e.newline(),
 
                 KeyCode::Char('a') if ctrl => e.home(),
@@ -915,11 +746,8 @@ fn handle_key(app: &mut App, k: KeyEvent) {
                 KeyCode::Right => e.right(),
                 KeyCode::Home => e.home(),
                 KeyCode::End => e.end(),
-                // A row up or down while there is one; the history only from
-                // the first or last row. Up/Down used to be history alone, so
-                // in a multi-line comment the arrow meant to reach the row
-                // above swapped the whole buffer for an older comment. `C-p`
-                // and `C-n` stay pure history.
+                // Up and Down move a row and reach the history only from the first or last one.
+                // `C-p` and `C-n` are always history: Up used to swap a multi-line draft for an older comment.
                 KeyCode::Up => {
                     if !e.up() {
                         e.history_prev();
@@ -931,43 +759,26 @@ fn handle_key(app: &mut App, k: KeyEvent) {
                     }
                 }
 
-                // Anything else with a modifier is a chord we do not bind, not
-                // text to insert. `unbound` covers ALT and the exotic three;
-                // SHIFT has to stay allowed or no capital letter could be typed.
+                // Modifier chords we do not bind are not text. SHIFT stays allowed, or no capital could be typed.
                 KeyCode::Char(c) if !ctrl && !unbound => e.insert(c),
                 _ => {}
             }
         }
-        // The emergency exit, bound once for every path through Normal mode. In
-        // raw mode C-c arrives as a keystroke and no SIGINT is ever raised, so
-        // without this line C-c leaves you trapped — and it has to survive the
-        // guard below, because the user who is already trying to bail out types
-        // `Esc` then `C-c`, which crossterm hands over as CONTROL|ALT. Sitting
-        // behind the peek arm as well as behind the ALT guard, it was reachable
-        // from neither.
+        // Emergency exit. Raw mode delivers C-c as a keystroke, not SIGINT, so this is the only
+        // way out. It must sit ahead of the ALT guard below: `Esc` then `C-c` arrives as CONTROL|ALT.
         Mode::Normal if ctrl && code == KeyCode::Char('c') => app.exit = Exit::Quit,
-        // Normal mode binds no ALT chord, and the arms below match on `code`
-        // alone — so without this guard `M-x` reached the plain `x` arm and
-        // removed an annotation, with no undo and no confirmation, while `M-q`
-        // quit. Input mode already guarded the other direction ("anything else
-        // with a modifier is a chord we do not bind"); this is the same rule for
-        // the other two modes. Emacs bindings make both chords reflex, and
-        // crossterm decodes a quick `Esc` then a key as that key's ALT chord.
+        // Normal mode binds no ALT chord, and the arms below match `code` alone, so without this
+        // guard `M-x` would reach plain `x`.
         Mode::Normal if unbound => {}
-        // The peek overlay swallows the movement keys: while it is up, j/k
-        // scroll the overlay rather than the cursor underneath it. Every binding
-        // here is the unmodified key and says so: the overlay used to close on
-        // `C-q` and `C-z` and scroll on `C-j`/`C-k`, which is the same "a chord
-        // we do not bind reached its unmodified action" bug as `M-x`.
+        // The peek overlay swallows keys: j/k scroll it rather than the cursor underneath.
         Mode::Normal if matches!(app.overlay, Overlay::Peek { .. }) => match code {
             KeyCode::Char('z' | 'q') | KeyCode::Esc if !ctrl => app.toggle_peek(),
             KeyCode::Char('j') | KeyCode::Down if !ctrl => app.scroll_peek(1),
             KeyCode::Char('k') | KeyCode::Up if !ctrl => app.scroll_peek(-1),
             _ => {}
         },
-        // The `?` overlay, like peek, swallows everything but its own keys: it
-        // covers the screen, so a key acting on what is underneath would act
-        // on something the reader cannot see.
+        // Like peek, the help overlay swallows every key but its own: a key acting underneath it
+        // would act on something the reader cannot see.
         Mode::Normal if matches!(app.overlay, Overlay::Help { .. }) => match code {
             KeyCode::Char('?' | 'q') | KeyCode::Esc if !ctrl => app.toggle_help(),
             KeyCode::Char('j') | KeyCode::Down if !ctrl => app.scroll_help(1),
@@ -980,9 +791,8 @@ fn handle_key(app: &mut App, k: KeyEvent) {
             KeyCode::Char('u') => app.page(-1, true),
             KeyCode::Char('f') => app.page(1, false),
             KeyCode::Char('b') => app.page(-1, false),
-            // Display-row motion. `j`/`k` move a source line, which is one
-            // keypress out of a line that wraps to thousands of rows; these
-            // reach the middle of one. Not `gj`/`gk`: `g` is already first line.
+            // Display-row motion: `j`/`k` step a source line, which can wrap to thousands of rows.
+            // Not `gj`/`gk`, since `g` is already first line.
             KeyCode::Char('n') => app.move_row(1),
             KeyCode::Char('p') => app.move_row(-1),
             _ => {}
@@ -998,8 +808,7 @@ fn handle_key(app: &mut App, k: KeyEvent) {
             KeyCode::Char('l') | KeyCode::Right => app.move_char(1),
             KeyCode::Char('J') => app.move_block(1),
             KeyCode::Char('K') => app.move_block(-1),
-            // Inline motions: the way to reach a code span or link sitting past
-            // the right edge of the pane without panning the viewport there.
+            // Reaches a code span or link past the right edge without panning the viewport.
             KeyCode::Char('w') => app.move_inline(1),
             KeyCode::Char('b') => app.move_inline(-1),
             KeyCode::Char('0') | KeyCode::Home => app.goto_line_start(),
@@ -1008,15 +817,12 @@ fn handle_key(app: &mut App, k: KeyEvent) {
             KeyCode::Char('G') => app.goto_last(),
             KeyCode::Char('v') => app.toggle_blocks(),
             KeyCode::Char('V') => app.toggle_lines(),
-            // widen / narrow along the markdown hierarchy
             KeyCode::Char('+' | '=') => app.expand(),
             KeyCode::Char('-' | '_') => app.contract(),
             KeyCode::Char('P') => app.toggle_pretty(),
             KeyCode::Char('z') => app.toggle_peek(),
-            // Enter is the primary; `c` stays bound because it is what the
-            // first two weeks of muscle memory reach for.
+            // `c` is kept beside Enter for muscle memory.
             KeyCode::Enter | KeyCode::Char('c') => app.begin_comment(),
-            // Capital for the document-level variant of the same action.
             KeyCode::Char('C') => app.begin_general(),
             KeyCode::Char('y') => app.place("yes"),
             KeyCode::Char('n') => app.place("no"),
@@ -1025,13 +831,10 @@ fn handle_key(app: &mut App, k: KeyEvent) {
             // Edit in place: the line's annotation, or the newest general one.
             KeyCode::Char('e') => app.edit_at_cursor(),
             KeyCode::Char('E') => app.edit_general(),
-            // `]`/`[` rather than `n`/`N`: vim already spells "next/previous
-            // change hunk" with brackets, and `n` is the one-key `no`.
+            // `]`/`[` rather than `n`/`N`: vim uses brackets for hunks, and `n` is `no`.
             KeyCode::Char(']') => app.goto_mark(1),
             KeyCode::Char('[') => app.goto_mark(-1),
-            // Steps get their own pair so a long numbered plan cannot bury the
-            // questions. `#` because it is what a numbered item is made of; `$`
-            // is its neighbour, which costs `$` as end-of-line (`End` remains).
+            // Own pair, so a long numbered plan cannot bury the questions. `$` costs end-of-line here; `End` remains.
             KeyCode::Char('$') => app.goto_step(1),
             KeyCode::Char('#') => app.goto_step(-1),
             KeyCode::Char('?') => app.toggle_help(),
@@ -1052,8 +855,7 @@ mod tests {
         p
     }
 
-    /// An empty directory of this test's own. Never the user's files, and never
-    /// shared with another test — several of these watch for a stray file.
+    /// Empty and private to one test: several tests assert that no stray file appears.
     fn scratch(name: &str) -> std::path::PathBuf {
         let d = tmp(name);
         let _ = std::fs::remove_dir_all(&d);
@@ -1061,10 +863,6 @@ mod tests {
         d
     }
 
-    /// The `--result` path was only ever tried after the session, so an
-    /// unwritable one was discovered when every annotation was already made and
-    /// the early `return` skipped the feedback markdown that was the only other
-    /// copy of them.
     #[test]
     fn preflight_rejects_an_unwritable_path_without_leaving_a_file() {
         let bad = tmp("no-such-dir/out.json");
@@ -1087,18 +885,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&good).unwrap(), "keep");
         let _ = std::fs::remove_file(&good);
 
-        // An empty `--result` is still refused, with the message the OS has
-        // always given it. Improving that message is somebody else's commit;
-        // quietly starting to *accept* it would be this one's fault.
+        // An empty result path is refused as well.
         assert!(preflight("").is_err());
     }
 
-    /// `exists()` follows symlinks, so a dangling `--result` link read as
-    /// absent: `create(true)` made the file it pointed at and `remove_file`
-    /// then unlinked the link. A result path deliberately pointed through a
-    /// symlink into a shared location silently stopped being an indirection,
-    /// and the zero-byte file the removal exists to prevent was left behind at
-    /// the other end — both halves of the doc comment broken by one run.
     #[cfg(unix)]
     #[test]
     fn preflight_asks_through_a_symlink_without_replacing_it() {
@@ -1107,7 +897,6 @@ mod tests {
         let target = dir.join("shared.json");
         let at = |p: &std::path::Path| preflight(p.to_str().unwrap());
 
-        // Dangling: the link is the only thing that exists yet.
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(at(&link).is_ok(), "refused a writable indirection");
         assert!(link.is_symlink(), "pre-flight deleted the symlink itself");
@@ -1116,8 +905,6 @@ mod tests {
             "pre-flight created the file the link points at"
         );
 
-        // Resolved: the file at the far end is probed, not emptied, and the
-        // link still points at it afterwards.
         std::fs::write(&target, "keep").unwrap();
         assert!(at(&link).is_ok());
         assert!(
@@ -1126,8 +913,6 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
 
-        // A chain is followed to its end, and one that lands nowhere writable
-        // is still an error — the link surviving is not a licence to accept it.
         let chained = dir.join("chain.json");
         std::os::unix::fs::symlink("out.json", &chained).unwrap();
         assert!(at(&chained).is_ok());
@@ -1141,17 +926,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The `existed` sample sat before the `open`, and `truncate(false)` meant
-    /// an interloper's file was opened intact and then unlinked as if this
-    /// process had made it. Deleting a file nobody asked to delete needs no
-    /// unlucky machine to matter, only an unlucky interleaving — and against a
-    /// writer sharing the path this lost thousands of files per twenty thousand
-    /// attempts.
-    ///
-    /// The property this pins is stronger than "usually survives": pre-flight
-    /// creates nothing at the result path at all, so there is no interleaving
-    /// left in which somebody else's file is the one it removes. A flaky pass
-    /// here would mean the property is back to being statistical.
+    /// The property is absolute, not statistical.
     #[test]
     fn preflight_destroys_no_file_it_did_not_create() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1190,7 +965,6 @@ mod tests {
             (0, 0),
             "pre-flight unlinked another writer's result file"
         );
-        // …and cleaned up after itself while doing it.
         let left: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -1200,11 +974,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `--result victim.md victim.md` passed pre-flight — the file is writable,
-    /// which is exactly the problem — and `finish` then replaced the document
-    /// with its review JSON. Every spelling of "the same file" is refused: the
-    /// path itself, a different spelling of it, a symlink to it and a hard link
-    /// to it. A different file with the same contents is not the same file.
     #[cfg(unix)]
     #[test]
     fn a_result_path_that_is_the_input_file_is_refused() {
@@ -1236,17 +1005,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `std::env::args()` panics on an argument that is not valid UTF-8, exiting
-    /// 101 with a panic message where README documents 0/1/2 and STATUS.md lists
-    /// "unreadable file -> exits 2" among the hardened edges. A Linux filename is
-    /// an arbitrary byte string, so a shell glob over a directory holding a
-    /// Latin-1 name reaches it with a file that is perfectly readable.
-    ///
-    /// This goes through `parse_args`, not `argv_utf8`, because the function was
-    /// never the risk. It was tested in isolation while the call site kept its
-    /// own copy of the decision, and a call site is exactly what a decoding rule
-    /// can be forgotten at: reverting that one line to `std::env::args()` left
-    /// the whole suite green with the panic back in the binary.
+    /// Goes through `parse_args`, not `argv_utf8`. The wiring is what can regress: a call site that
+    /// calls `std::env::args()` again would bring the panic back with every decoder test still green.
     #[cfg(unix)]
     #[test]
     fn a_non_utf8_argument_reaches_the_parser_as_an_error_not_a_panic() {
@@ -1255,23 +1015,16 @@ mod tests {
         let bad = || OsString::from_vec(vec![0xff, b'b', b'a', b'd']);
         let ok = |s: &str| OsString::from(s);
 
-        // As the FILE, as a flag's value, and as a stray operand alike: the
-        // whole list is decoded before any of it is interpreted.
         for case in [
             vec![bad()],
             vec![ok("--label"), bad(), ok("f.md")],
             vec![ok("--result"), ok("o.json"), ok("f.md"), bad()],
-            // `--help` is no exception. An argument list that cannot be decoded
-            // is an error whatever else is on it; printing help while quietly
-            // dropping the argument nobody could read is the worse answer.
             vec![ok("--help"), bad()],
         ] {
             let err = parse_args(case.clone().into_iter())
                 .err()
                 .unwrap_or_else(|| panic!("{case:?} parsed instead of erroring"));
             assert!(err.contains("not valid UTF-8"), "{case:?}: {err}");
-            // The message shows the argument, lossily, so the human can tell
-            // which one it was.
             assert!(err.contains('\u{fffd}'), "{case:?}: {err}");
         }
 
@@ -1288,19 +1041,13 @@ mod tests {
         parse_argv(a.iter().map(ToString::to_string).collect())
     }
 
-    /// `--result` and `--label` took the next token whatever it was, so a
-    /// mistyped command line silently did something else: `--result --label
-    /// out.json f.md` wrote the review to a file literally named `--label`, and
-    /// `--label --result o.json` ate the result path so nothing was saved.
     #[test]
     fn a_flag_is_never_swallowed_as_another_flags_value() {
         assert!(argv(&["--result", "--label", "o.json", "f.md"]).is_err());
         assert!(argv(&["--label", "--result", "o.json", "f.md"]).is_err());
         assert!(argv(&["--result", "--raw", "f.md"]).is_err());
-        // Still an error when the flag is simply last, as it always was.
         assert!(argv(&["f.md", "--result"]).is_err());
 
-        // And the ordinary forms keep working.
         let a = argv(&["--result", "o.json", "--label", "PLAN.md", "f.md"])
             .unwrap()
             .unwrap();
@@ -1308,17 +1055,11 @@ mod tests {
         assert_eq!(a.label.as_deref(), Some("PLAN.md"));
         assert_eq!(a.file, "f.md");
 
-        // The refusal now says how to mean it, which is the whole reason the
-        // guard is tolerable: it is a spelling rule, not a ban.
+        // The refusal names the `=` spelling, so the guard is a spelling rule, not a ban.
         let e = argv(&["--label", "-WIP", "f.md"]).err().unwrap();
         assert!(e.contains("--label=-WIP"), "{e}");
     }
 
-    /// `--format` is the only flag with a closed set of values, so it is the
-    /// only one where a typo can be caught, and it must be: the wrong backend
-    /// is silent. Opening a `.tex` file as markdown does not fail, it produces
-    /// a unit list built from `#` and `_` that mean nothing there, and every
-    /// comment filed against it names lines the reviewer did not select.
     #[test]
     fn format_takes_a_known_name_in_both_spellings_and_nothing_else() {
         let ok = |a: &[&str]| argv(a).unwrap().unwrap();
@@ -1333,10 +1074,7 @@ mod tests {
             Some(Format::Markdown)
         );
 
-        // A name no backend answers to is refused, and the message says what
-        // would have worked — including through the `=` spelling, which takes
-        // its value verbatim and so is the one that reaches `named_format`
-        // without the dash guard in front of it.
+        // `=` takes its value verbatim, so it reaches `named_format` without the dash guard.
         for bad in [
             vec!["--format", "latex", "f.tex"],
             vec!["--format=latex", "f.tex"],
@@ -1349,15 +1087,11 @@ mod tests {
             assert!(e.contains("markdown, plain"), "{bad:?}: {e}");
         }
 
-        // And it obeys the rules every other valued flag obeys.
         assert!(argv(&["--format", "--raw", "f.md"]).is_err());
         assert!(argv(&["f.md", "--format"]).is_err());
     }
 
-    /// A file whose name starts with a dash could not be named at all: every
-    /// such token reached the unknown-flag arm. `--` sat in that same arm, so
-    /// giving it the end-of-flags meaning every getopt already gives it takes
-    /// nothing away.
+    /// Without `--`, a file whose name starts with a dash cannot be named at all.
     #[test]
     fn a_double_dash_ends_the_flags() {
         let file = |a: &[&str]| argv(a).unwrap().unwrap().file;
@@ -1371,7 +1105,6 @@ mod tests {
         // — so `-- -- f.md` names two files, which is refused like any two.
         assert_eq!(file(&["--", "--"]), "--");
         assert!(argv(&["--", "--", "f.md"]).is_err());
-        // Flags before it are still flags.
         let a = argv(&["--raw", "--label", "PLAN.md", "--", "-f.md"])
             .unwrap()
             .unwrap();
@@ -1379,7 +1112,6 @@ mod tests {
         assert_eq!(a.label.as_deref(), Some("PLAN.md"));
         assert!(!a.pretty);
 
-        // On its own it names no file, which is the same error as no arguments.
         assert!(argv(&["--"]).is_err());
         // And it is not a value: `--result --` is the mistake the value guard
         // exists to catch, not a request for a file named `--`. Say
@@ -1387,10 +1119,7 @@ mod tests {
         assert!(argv(&["--result", "--", "f.md"]).is_err());
     }
 
-    /// Two operands used to mean "the last one": `marginal --dump-blocks a.md
-    /// b.md` dumped `b.md` and said nothing about `a.md`, and a TUI run filed
-    /// its verdict under whichever name a glob sorted last. Refused now, on
-    /// either side of `--`, with both names in the message.
+    /// Two operands are refused rather than resolved to the last one: a glob matching two files must not decide which one is reviewed.
     #[test]
     fn a_second_file_is_refused_not_silently_preferred() {
         for bad in [
@@ -1403,15 +1132,10 @@ mod tests {
             let e = argv(bad).err().unwrap_or_else(|| panic!("{bad:?} parsed"));
             assert!(e.contains("a.md") && e.contains("b.md"), "{bad:?}: {e}");
         }
-        // One operand, however it is reached, still parses.
         assert_eq!(argv(&["--raw", "a.md"]).unwrap().unwrap().file, "a.md");
         assert_eq!(argv(&["--", "a.md"]).unwrap().unwrap().file, "a.md");
     }
 
-    /// `--result=o.json` failed with `unknown flag: --result=o.json`, blaming a
-    /// flag that exists for the shape of the token. The `=` form is also the
-    /// only way to give a flag a value that starts with a dash — a path can
-    /// dodge with `./-x`, but a label is free text and `-WIP` is a name.
     #[test]
     fn a_flag_takes_its_value_after_an_equals_sign_too() {
         let ok = |a: &[&str]| argv(a).unwrap().unwrap();
@@ -1421,10 +1145,6 @@ mod tests {
         assert_eq!(a.label.as_deref(), Some("PLAN.md"));
         assert_eq!(a.file, "f.md");
 
-        // Verbatim: dashes, a second `=`, and the empty value all pass through.
-        // `--label=` is exactly `--label ''`, which has always been accepted;
-        // an empty `--result` is refused later, by the pre-flight, exactly as
-        // `--result ''` is.
         assert_eq!(ok(&["--label=-WIP", "f.md"]).label.as_deref(), Some("-WIP"));
         assert_eq!(
             ok(&["--label=-- draft --", "f.md"]).label.as_deref(),
@@ -1438,9 +1158,6 @@ mod tests {
         assert_eq!(ok(&["--label=", "f.md"]).label.as_deref(), Some(""));
         assert_eq!(ok(&["--result=", "f.md"]).result.as_deref(), Some(""));
 
-        // An `=` is not suddenly special everywhere. The flags that take no
-        // value do not start taking one, an empty flag name is not the
-        // end-of-flags marker wearing a value, and a filename may contain `=`.
         for bad in [
             &["--raw=1", "f.md"],
             &["--dump-blocks=1", "f.md"],
@@ -1451,7 +1168,6 @@ mod tests {
             assert_eq!(e, format!("unknown flag: {}", bad[0]), "{bad:?}");
         }
         assert_eq!(ok(&["a=b.md"]).file, "a=b.md");
-        // Past `--` it is a filename like any other.
         assert_eq!(ok(&["--", "--label=x"]).file, "--label=x");
     }
 
@@ -1461,10 +1177,6 @@ mod tests {
         KeyEvent::new(KeyCode::Char(c), m)
     }
 
-    /// `ctrl` was bound at function scope but `alt` only inside the `Mode::Input(Target::Selection)`
-    /// arm, and the peek and Normal arms match on `code` alone. So every ALT
-    /// chord fell through to its unmodified binding: `M-x` removed an annotation
-    /// with no undo and no confirmation, and `M-q` quit.
     #[test]
     fn normal_mode_binds_no_alt_chord() {
         let mut app = App::open("t.md".into(), DOC, Format::Markdown);
@@ -1479,15 +1191,12 @@ mod tests {
         handle_key(&mut app, key('q', KeyModifiers::ALT));
         assert!(matches!(app.exit, Exit::Running { .. }), "M-q quit");
 
-        // The unmodified keys still work, so the guard is not a blanket mute.
         handle_key(&mut app, key('x', KeyModifiers::NONE));
         assert!(app.annotations.is_empty(), "plain x stopped working");
         handle_key(&mut app, key('q', KeyModifiers::NONE));
         assert_eq!(app.exit, Exit::Quit, "plain q stopped working");
     }
 
-    /// `n` is the one-key `no`, `C-n` is a row motion and `M-n` binds
-    /// nothing. Only the first of the three may annotate.
     #[test]
     fn plain_y_and_n_answer_and_their_chords_do_not() {
         let mut app = App::open("t.md".into(), DOC, Format::Markdown);
@@ -1522,9 +1231,7 @@ mod tests {
         app
     }
 
-    /// `Q` sits one shift away from `q` and throws away work nothing brings
-    /// back, so over annotations it asks first — and anything in between is a
-    /// change of mind, not half of a confirmation.
+    /// `Q` throws away work nothing brings back, so over annotations it needs a second `Q` in a row. Any other key disarms it.
     #[test]
     fn abort_needs_a_second_q_in_a_row_once_something_is_annotated() {
         let mut app = App::open("t.md".into(), DOC, Format::Markdown);
@@ -1548,9 +1255,6 @@ mod tests {
         assert_eq!(app.exit, Exit::Abort);
     }
 
-    /// The autosave has already put a `final: false` snapshot on disk, which a
-    /// launcher hands back as an interrupted review. An abort that left it
-    /// would send exactly what the human chose not to.
     #[test]
     fn an_abort_removes_the_autosave_and_prints_nothing() {
         let out = scratch("abort").join("out.json");
@@ -1576,13 +1280,7 @@ mod tests {
         app
     }
 
-    /// The ALT guard was a denylist of two bits sitting in front of the CONTROL
-    /// arm, so it got both ends wrong. `C-c` is the only way out of raw mode —
-    /// no SIGINT is raised — and the sequence someone types once they are
-    /// already trying to bail out is `Esc` then `C-c`, which crossterm decodes
-    /// as CONTROL|ALT: swallowed, in Normal mode and behind the peek overlay
-    /// alike. `crossterm::KeyModifiers` has six bits, and this sweeps all 64
-    /// combinations rather than the two the guard happened to name.
+    /// Sweeps all 64 modifier combinations: `Esc` then `C-c` arrives as CONTROL|ALT, and the exit must survive it.
     #[test]
     fn the_emergency_exit_survives_every_modifier_in_every_mode() {
         for bits in 0..64u8 {
@@ -1607,9 +1305,7 @@ mod tests {
                 "peek overlay: C-c with {m:?} did not quit"
             );
 
-            // In Input mode C-c is cancel, not quit — the escape hatch out of
-            // the comment editor, and equally unreachable if a stray modifier
-            // can turn it into an ordinary keystroke.
+            // In Input mode C-c cancels rather than quits.
             let mut app = App::open("t.md".into(), DOC, Format::Markdown);
             handle_key(&mut app, key('c', KeyModifiers::NONE));
             assert_eq!(app.mode, Mode::Input(Target::Selection), "setup failed");
@@ -1623,13 +1319,6 @@ mod tests {
         }
     }
 
-    /// The class the ALT guard only half closed: it named ALT and CONTROL, which
-    /// leaves SUPER, HYPER and META falling through to the unmodified bindings —
-    /// `Super-x` removed an annotation exactly as `M-x` did. Nothing can produce
-    /// those today (ratatui pushes no Kitty enhancement flags), and nothing warns
-    /// the day something does. SHIFT is the one modifier that must ride along:
-    /// crossterm sets it on every uppercase char, so a guard that swallowed it
-    /// would take `J`, `K`, `G`, `V` and `P` with it.
     #[test]
     fn only_shift_rides_along_with_a_normal_mode_binding() {
         for bits in 0..64u8 {
@@ -1675,10 +1364,7 @@ mod tests {
         );
     }
 
-    /// Input mode named the same two bits: "anything else with a modifier is a
-    /// chord we do not bind" was spelled `!ctrl && !alt`, so `Super-Z` typed a
-    /// `Z` into the comment. Same sweep, same rule — only SHIFT rides along,
-    /// because that is how a capital letter arrives in the first place.
+    /// Only an unmodified character is typed, or SHIFT, which capitals carry: `Super-Z` must not insert a `Z`.
     #[test]
     fn input_mode_inserts_only_an_unmodified_character() {
         for bits in 0..64u8 {
@@ -1695,9 +1381,6 @@ mod tests {
         }
     }
 
-    /// A CONTROL chord means the same thing however much else is held down, so
-    /// `Esc` then `C-d` — CONTROL|ALT, the way an Emacs-trained hand pages — has
-    /// to page. The ALT guard sat in front of the CONTROL arm and ate all six.
     #[test]
     fn a_ctrl_chord_keeps_its_meaning_when_alt_rides_along() {
         let doc: String = (1..=60).map(|i| format!("line {i}\n\n")).collect();
@@ -1722,7 +1405,6 @@ mod tests {
         }
     }
 
-    /// The peek overlay matches on `code` alone too.
     #[test]
     fn the_peek_overlay_binds_no_alt_chord() {
         let mut app = App::open("t.md".into(), DOC, Format::Markdown);
@@ -1742,11 +1424,7 @@ mod tests {
         );
     }
 
-    /// …and the same was true of its CONTROL chords, which the ALT-only guard
-    /// never covered: `C-q` and `C-z` closed the overlay and `C-j`/`C-k`
-    /// scrolled it, because every arm matched on `code` alone. `C-c` stays
-    /// bound — it is the emergency exit — and the plain keys stay bound, so the
-    /// overlay is never a room with no door.
+    /// `C-c` stays bound so the overlay is never a room with no door. The other CONTROL chords are not.
     #[test]
     fn the_peek_overlay_binds_no_ctrl_chord_but_the_exit() {
         for c in ['q', 'z'] {
@@ -1776,7 +1454,6 @@ mod tests {
             );
         }
 
-        // The overlay still scrolls and still closes on the unmodified keys.
         let mut app = peeking();
         handle_key(&mut app, key('j', KeyModifiers::NONE));
         assert_eq!(
@@ -1807,10 +1484,7 @@ mod tests {
     }
 
     const INPUT_TEXT: &str = "alpha beta gamma";
-    /// Byte 8 — `alpha be|ta gamma`. Inside a word, with a whole word on either
-    /// side and a space either way, so a motion or a kill that goes the wrong
-    /// direction lands somewhere visibly different rather than on the same
-    /// boundary the right one would have found.
+    /// Byte 8, `alpha be|ta gamma`: inside a word, so a motion or kill in the wrong direction lands somewhere visibly different.
     const INPUT_CURSOR: usize = 8;
 
     /// Input mode, one comment already committed so the history is not empty,
@@ -1832,17 +1506,11 @@ mod tests {
         app
     }
 
-    /// Every binding Input mode has, against the buffer it is supposed to leave
-    /// behind. `handle_key` is a 64-arm dispatch table typed out by hand and it
-    /// had exactly two tests, neither of which pressed a readline key: `C-k`
-    /// calling `kill_to_start` and `C-u` calling `kill_to_end` would have passed
-    /// the suite, and so would `M-f` moving left. The editor's own tests cannot
-    /// see it — they call the methods, and it is the wiring that is unproven.
+    /// Every Input mode binding, checked against the buffer it should leave: a `C-k` wired to
+    /// `kill_to_start` would still pass a bare "does something" check.
     ///
-    /// One row per arm of the `Mode::Input(Target::Selection)` match, in the order they appear
-    /// there. `C-n` and `Down` need a `C-p` first: with nothing being browsed
-    /// they are documented no-ops, and a row asserting "nothing happened" would
-    /// pass just as well if they were unbound.
+    /// `C-n` and `Down` need a `C-p` first: with nothing being browsed they are no-ops, and a row
+    /// asserting "nothing happened" would pass whether or not they were bound.
     #[test]
     fn every_input_mode_binding_does_what_its_name_says() {
         let ctrl = KeyModifiers::CONTROL;
@@ -2061,17 +1729,6 @@ mod tests {
         }
     }
 
-    /// `C-p` leaves the cursor at the end of the recalled entry, which is
-    /// exactly where `C-k` and `M-d` have nothing to kill — and the five kill
-    /// keys ended history browsing whether or not they killed anything. The
-    /// screen did not change, nothing was edited, and the draft parked by the
-    /// `C-p` became unreachable by any key. Every row here is a sequence a hand
-    /// actually types: recall an old comment, decide against reusing it, and
-    /// press the key that clears a line.
-    ///
-    /// `editor.rs` could not see it. Its tests call the methods and assert on
-    /// the buffer, and the buffer is identical either way; what differs is the
-    /// key you have to press next.
     #[test]
     fn a_kill_key_that_kills_nothing_leaves_the_draft_recallable() {
         let ctrl = KeyModifiers::CONTROL;
@@ -2104,15 +1761,6 @@ mod tests {
         }
     }
 
-    /// The other way the draft went missing, and the one that needed no no-op:
-    /// recall a comment, change your mind about a word of it, and go looking
-    /// again. The second `C-p` saw `browsing == None` — an edit turns it off —
-    /// and parked the recalled comment over the draft, so `C-n` handed back
-    /// `older note!` and the draft was gone with no key left to reach it.
-    ///
-    /// The editor's own tests could not see this either: the one that types
-    /// after a recall asserts exactly the first three keystrokes and stops one
-    /// `C-p` short of the loss.
     #[test]
     fn a_recalled_comment_you_have_edited_is_not_your_draft() {
         let ctrl = KeyModifiers::CONTROL;
@@ -2137,10 +1785,6 @@ mod tests {
         assert_eq!(app.annotations[1].text, INPUT_TEXT);
     }
 
-    /// Up in a multi-line comment recalled an older comment over the whole
-    /// buffer instead of going to the row above. Now the arrows walk the rows
-    /// and reach the history only from the first or last one; `C-p`/`C-n`
-    /// are still the history from anywhere.
     #[test]
     fn up_and_down_walk_the_rows_before_the_history() {
         let plain = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
@@ -2172,16 +1816,11 @@ mod tests {
         handle_key(&mut app, plain(KeyCode::Down));
         assert_eq!(app.editor.row_col(), (2, 7));
 
-        // C-p is the history even from the middle of a multi-line draft.
         handle_key(&mut app, plain(KeyCode::Up));
         handle_key(&mut app, key('p', KeyModifiers::CONTROL));
         assert_eq!(app.editor.text(), "older note");
     }
 
-    /// Esc and `C-c` in the editor discarded the draft for good — a long,
-    /// multi-line one included — and `C-c` is also the reflex for "get me out".
-    /// Both still leave the editor with nothing committed, but the draft is now
-    /// the newest history entry: open a comment, `C-p`, and it is back.
     #[test]
     fn a_cancelled_comment_comes_back_with_one_recall() {
         let draft = "first line\nsecond line";
@@ -2204,11 +1843,6 @@ mod tests {
         }
     }
 
-    /// A paste used to arrive as keystrokes: the newline in `see:\nxx` was
-    /// Enter, which committed `see:`, and the two `x` that followed were
-    /// Normal-mode `x` — two annotations removed with no undo. With bracketed
-    /// paste on, the terminal hands it over as one `Event::Paste`, and this is
-    /// what has to happen to it: all of it in the comment, none of it a key.
     #[test]
     fn a_multi_line_paste_is_comment_text_not_keystrokes() {
         let mut app = annotated();
@@ -2230,9 +1864,6 @@ mod tests {
         assert_eq!(app.annotations[1].text, "see:\nxx\nq");
     }
 
-    /// Outside the editor there is nowhere for text to go, and replaying it as
-    /// keys is the bug itself — so a paste in Normal mode does nothing at all,
-    /// over an annotation and behind the peek overlay alike.
     #[test]
     fn a_paste_in_normal_mode_is_ignored_not_replayed() {
         let mut app = annotated();
@@ -2263,14 +1894,6 @@ mod tests {
         );
     }
 
-    /// The other half of "a bad `--result` must not cost the session", and the
-    /// half that was never tested. `preflight` catches an unwritable path before
-    /// a word is written, but it cannot catch a disk that fills up, a directory
-    /// removed mid-session or a path that only fails on the real write — and on
-    /// that path the feedback markdown is the last copy of the annotations in
-    /// existence. An early `return` here once threw a whole session away; the
-    /// fix went in with no test, because the only seam was `main` and `main`
-    /// needs a terminal.
     #[test]
     fn a_failed_result_write_still_hands_back_the_feedback() {
         let bad = tmp("finish-no-such-dir").join("out.json");
@@ -2283,10 +1906,6 @@ mod tests {
         assert!(!bad.exists(), "the write was supposed to fail");
     }
 
-    /// …and the ordinary endings it shares its code with, so that "still prints
-    /// the feedback" cannot be met by printing it unconditionally and calling
-    /// every session a failure. The exit code is the diagnostic: 0 approved,
-    /// 1 changes requested, 2 the review is only in the text above.
     #[test]
     fn finish_writes_the_result_and_grades_the_session() {
         let dir = scratch("finish");
@@ -2301,9 +1920,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["final"], true, "the human quit, so this is the verdict");
 
-        // A clean review prints nothing and exits 0 — but still writes the
-        // file, because the result file is the verdict and "no annotations" is
-        // a verdict. Only stdout is allowed to be empty here.
+        // A clean review still writes the file: "no annotations" is a verdict. Only stdout is empty.
         let clean = dir.join("clean.json");
         let app = App::open("t.md".into(), DOC, Format::Markdown);
         let (feedback, code) = finish(&app, Some(clean.to_str().unwrap()), &End::Quit);
@@ -2313,8 +1930,6 @@ mod tests {
             .unwrap()
             .contains("approved"));
 
-        // With no `--result` there is nothing to fail: stdout is the only output
-        // and the exit code still splits clean from annotated.
         let (feedback, code) = finish(&annotated(), None, &End::Quit);
         assert_eq!(code, 1);
         assert!(feedback.contains("keep me"));
@@ -2339,12 +1954,6 @@ mod tests {
         v
     }
 
-    /// `fs::write` truncates and then writes, so a kill between the two left an
-    /// empty result file — which a launcher reads as a verdict, or fails to
-    /// parse — and a disk that filled half-way left a torn one. The write now
-    /// goes to a temporary file that is renamed over the target, and every
-    /// property the direct write had is kept: a symlink is written *through*,
-    /// not replaced, and the file's permissions survive.
     #[cfg(unix)]
     #[test]
     fn a_result_write_is_all_or_nothing_and_keeps_links_and_modes() {
@@ -2362,14 +1971,12 @@ mod tests {
         assert_eq!(mode, 0o600, "the replacement lost the file's mode");
         assert_eq!(entries(&dir), ["out.json"], "a temporary file was left");
 
-        // Through a symlink: the far end is replaced, the link stays a link.
         let link = dir.join("link.json");
         std::os::unix::fs::symlink("out.json", &link).unwrap();
         write_atomic(link.to_str().unwrap(), "three").unwrap();
         assert!(link.is_symlink(), "the rename replaced the link");
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "three");
 
-        // A stale temporary file of this pid is a leftover, not an obstacle.
         std::fs::write(
             dir.join(format!(".out.json.marginal-{}.tmp", std::process::id())),
             "stale",
@@ -2379,16 +1986,13 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "four");
         assert_eq!(entries(&dir), ["link.json", "out.json"]);
 
-        // A failed write leaves the old file whole and nothing beside it.
         assert!(write_atomic(dir.join("gone/x.json").to_str().unwrap(), "x").is_err());
         assert!(write_atomic("", "x").is_err());
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "four");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The rename needs a new file in the directory, so a writable result file
-    /// in a directory that takes none would pass the old pre-flight and then
-    /// fail on the first save, after the human had started.
+    /// The rename needs a new file in the directory, so a writable result in a directory that takes none must be refused up front.
     #[cfg(unix)]
     #[test]
     fn preflight_refuses_a_writable_file_in_a_directory_that_takes_no_new_one() {
@@ -2408,11 +2012,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Results were written once, in `finish`, after the last key — so a
-    /// session that was killed took every annotation with it. Now each change
-    /// is on disk as soon as it is made, marked `final: false`, and a session
-    /// in which nothing changed writes nothing: "no file, no verdict" still
-    /// holds for a review that never got started.
     #[test]
     fn every_change_to_the_annotations_is_on_disk_before_the_next_key() {
         let dir = scratch("autosave");
@@ -2449,18 +2048,15 @@ mod tests {
         press(&mut app, &mut save, plain(KeyCode::Char('k')));
         assert!(!out.exists(), "a key that changed nothing rewrote the file");
 
-        // Removal is a change too, and an emptied review says so.
         press(&mut app, &mut save, plain(KeyCode::Char('x')));
         let v = read();
         assert_eq!(v["annotations"].as_array().unwrap().len(), 0, "{v}");
         assert_eq!(v["decision"], "approved");
         assert_eq!(v["final"], false);
 
-        // And the quit overwrites the snapshot with the verdict.
         let (_, code) = finish(&app, Some(path), &End::Quit);
         assert_eq!((code, read()["final"].clone()), (0, true.into()));
 
-        // Without --result there is nowhere to save and nothing is attempted.
         let mut app = annotated();
         let mut none = Autosave::new(&app, None);
         none.after_event(&mut app);
@@ -2468,8 +2064,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A save that fails is not fatal — `finish` tries again and the feedback
-    /// on stdout is the rescue — but it must not be silent either.
     #[test]
     fn a_failing_autosave_says_so_on_the_status_line() {
         let bad = tmp("autosave-no-such-dir").join("out.json");
@@ -2482,13 +2076,10 @@ mod tests {
         assert!(app.status.starts_with("autosave failed"), "{}", app.status);
     }
 
-    /// One scripted step of a fake terminal.
     enum Step {
         Ev(Event),
-        /// A tick with no input.
         Idle,
         Fail,
-        /// A signal arrives during this wait.
         Signal(i32),
         Panic,
     }
@@ -2549,7 +2140,6 @@ mod tests {
         }
     }
 
-    /// `c`, the text, Enter: one committed annotation, as keys.
     fn comment(text: &str) -> Vec<Step> {
         let k = |c| Step::Ev(Event::Key(KeyEvent::new(c, KeyModifiers::NONE)));
         let mut v = vec![k(KeyCode::Char('c'))];
@@ -2558,8 +2148,6 @@ mod tests {
         v
     }
 
-    /// Drive a whole session against `steps` and finish it, as `main` does.
-    /// Returns how it ended, the exit code, the feedback and the result file.
     fn session(
         name: &str,
         steps: Vec<Step>,
@@ -2580,11 +2168,6 @@ mod tests {
         (end, code, feedback, json)
     }
 
-    /// SIGTERM and SIGHUP killed the process outright: the annotations were
-    /// only in memory, and SIGTERM left the terminal raw on the alternate
-    /// screen. Now a stop signal is a flag the loop reads on its next tick,
-    /// and the session goes through `finish` like any other: the review is
-    /// written, marked not final, printed, and the exit is 2.
     #[test]
     fn a_stop_signal_ends_the_session_through_finish() {
         for sig in STOP_SIGNALS {
@@ -2604,10 +2187,7 @@ mod tests {
         }
     }
 
-    /// A draw or a read that failed returned from `main` with exit 2 and
-    /// nothing written — the early return `finish` exists to prevent, reached
-    /// by the other door. Neither is retried: an error ends the session at
-    /// once, so a terminal that errors forever cannot keep it spinning.
+    /// A draw or read error still writes the review, and is not retried: a terminal that errors forever cannot keep the loop spinning.
     #[test]
     fn a_terminal_error_still_writes_the_review() {
         let mut steps = comment("keep me");
@@ -2637,10 +2217,6 @@ mod tests {
         assert_eq!(json["annotations"][0]["text"], "keep me");
     }
 
-    /// With SIGHUP ignored, closing the terminal left the process spinning a
-    /// whole core forever: crossterm's reader loops on a hung-up tty without
-    /// ever returning. The loop now looks up every tick, and a terminal that
-    /// is no longer a terminal ends the session on the first idle tick.
     #[test]
     fn a_terminal_that_went_away_ends_the_session_on_the_next_tick() {
         let mut steps = comment("keep me");
@@ -2653,7 +2229,6 @@ mod tests {
         assert_eq!(code, 2);
         assert_eq!(json["annotations"][0]["text"], "keep me");
 
-        // On the first idle tick, not after waiting out the rest.
         let stop = AtomicUsize::new(0);
         let mut app = App::open("t.md".into(), DOC, Format::Markdown);
         let mut save = Autosave::new(&app, None);
@@ -2671,9 +2246,6 @@ mod tests {
         assert_eq!(fake.draws, 1 + 3, "an idle tick redrew");
     }
 
-    /// A panic anywhere in the loop unwound out of `main`: exit 101, and the
-    /// annotations went with it. Caught now, it ends the session like any
-    /// other failure — written, printed, exit 2.
     #[test]
     fn a_panic_mid_session_still_writes_the_review() {
         let mut steps = comment("keep me");
@@ -2686,7 +2258,6 @@ mod tests {
         assert_eq!(json["final"], false);
     }
 
-    /// …and the one ending that is the human's: `q` is final and graded 0/1.
     #[test]
     fn only_a_quit_is_final() {
         let mut steps = comment("keep me");
