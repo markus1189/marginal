@@ -1,12 +1,9 @@
-//! Markdown highlighting from the AST `blocks` already built: no second parser,
-//! no regexes. Tags name a style; `ui` maps them to colours.
-//!
-//! Marks are emitted parent-before-child and the renderer lets later marks win,
-//! so a `strong` run inside a blockquote overrides the quote's styling.
+//! No second parser: highlighting reads the AST `blocks` built. Emit marks
+//! parent-before-child, since the renderer lets later marks win.
 
 use crate::blocks::{Kind, TreeNode};
 
-/// `(start_byte, end_byte, tag)` ranges for one line.
+/// Byte offsets, end exclusive.
 pub type LineMarks = Vec<(usize, usize, &'static str)>;
 
 const fn tag_of(kind: Kind) -> Option<&'static str> {
@@ -25,8 +22,7 @@ const fn tag_of(kind: Kind) -> Option<&'static str> {
         Kind::BlockQuote => "quote",
         Kind::TableRow => "table",
         Kind::TableCell => "cell",
-        // Paragraphs, lists, items and text runs carry no styling of their own;
-        // tagging them would flatten everything nested inside.
+        // Tagging these would paint over the quote styling around them.
         Kind::Document
         | Kind::Section { .. }
         | Kind::Paragraph
@@ -38,8 +34,6 @@ const fn tag_of(kind: Kind) -> Option<&'static str> {
     })
 }
 
-/// Only sound for a heading comrak parsed as ATX: for a setext heading the same
-/// run at the start column is text, not a marker.
 fn heading_marker_len(line: &str) -> usize {
     let hashes = line.bytes().take_while(|b| *b == b'#').count();
     if hashes == 0 {
@@ -49,10 +43,6 @@ fn heading_marker_len(line: &str) -> usize {
     hashes + rest.len() - rest.trim_start_matches(' ').len()
 }
 
-/// Fallback for a list item with no content on its start line (`-` alone, or
-/// `- [x]` with nothing after it). Otherwise `walk` uses comrak's child column.
-/// Only a checkbox can follow the marker in that case, so the checkbox rule
-/// below is never asked a question it can get wrong.
 fn list_marker_len(line: &str, from: usize) -> usize {
     let Some(rest) = line.get(from..) else {
         return 0;
@@ -73,9 +63,8 @@ fn list_marker_len(line: &str, from: usize) -> usize {
     while b.get(i).is_some_and(|c| matches!(c, b' ' | b'\t')) {
         i += 1;
     }
-    // Task checkbox. comrak's tasklist scanner requires whitespace or end of line
-    // after the `]`; without it this is ordinary text. `[`, the marker and `]` are
-    // ASCII, so `i += 3` stays on a char boundary.
+    // comrak requires whitespace or end of line after the `]`. `i += 3` is a char
+    // boundary only because `[`, the marker and `]` are ASCII.
     if b.get(i) == Some(&b'[')
         && b.get(i + 1)
             .is_some_and(|c| matches!(c, b' ' | b'x' | b'X'))
@@ -90,11 +79,9 @@ fn list_marker_len(line: &str, from: usize) -> usize {
     i
 }
 
-/// Container chrome at the head of a continuation line (quote markers,
-/// indentation), capped at `lead`, the node's start column. comrak reports
-/// continuation lines from column 1, so the cap keeps indentation deeper than
-/// the node's own as content. Unlike `App::slice`, this also skips the spaces
-/// that stand in for a list marker, which an underline would otherwise cover.
+/// Capped at `lead`: comrak reports continuation lines from column 1, so deeper
+/// indentation is content. Unlike `App::slice`, also skips the padding that stands
+/// in for a list marker, which an underline would otherwise cover.
 fn chrome_len(text: &str, lead: usize) -> usize {
     text.bytes()
         .take(lead)
@@ -115,8 +102,8 @@ fn is_diff_fence(line: &str, from: usize, (_, n): (u8, usize)) -> bool {
         .is_some_and(|w| w.eq_ignore_ascii_case("diff") || w.eq_ignore_ascii_case("patch"))
 }
 
-/// `@@ -a,b +c,d @@` → `(b, d)`. `None` for a header this cannot read; the
-/// caller then treats the hunk as having no known end.
+/// `@@ -a,b +c,d @@` gives `(b, d)`; an omitted count is 1. `None` for an
+/// unreadable header, so the caller treats the hunk as open-ended.
 fn hunk_counts(header: &str) -> Option<(usize, usize)> {
     let mut it = header.split_whitespace().skip(1);
     let count = |s: &str, sign: char| -> Option<usize> {
@@ -126,21 +113,17 @@ fn hunk_counts(header: &str) -> Option<(usize, usize)> {
     Some((count(it.next()?, '-')?, count(it.next()?, '+')?))
 }
 
-/// Per-line tags for a ```` ```diff ```` or ```` ```patch ```` fence body:
-/// `diff-add`, `diff-del`, `diff-hunk`, and `diff-meta` for the `---`/`+++` pair.
 /// Emitted after the fence's `code` mark so they win over it.
 ///
-/// A removed line starting `--` reads as `---`, like a file header. As `git
-/// apply` decides it: inside a hunk whose header gave counts, a line is body
-/// until those counts run out. Outside one, `---` is a header only when `+++`
-/// follows. The second case is what the bare hunk bodies from the
-/// `/marginal-diff` launcher need.
+/// A removed `--` line reads as `---`. Inside a hunk with counts it is body until
+/// the counts run out, as `git apply` decides. Outside one, `---` is a header only
+/// when `+++` follows, which the bare bodies from `/marginal-diff` need.
 fn diff_marks(code: &TreeNode, lines: &[&str], out: &mut [LineMarks]) {
     let span = code.span;
     let lead = span.start.col - 1;
     let opener = lines.get(span.start.line - 1).copied().unwrap_or("");
     let Some(fence) = fence_at(opener, lead) else {
-        return; // an indented code block has no info string
+        return;
     };
     if !is_diff_fence(opener, lead, fence) {
         return;
@@ -244,8 +227,8 @@ fn walk(node: &TreeNode, lines: &[&str], out: &mut Vec<LineMarks>) {
             }
         }
 
-        // Markers get their own, dimmer tag. Pushed after the node's own mark
-        // so they win, and before the children so real content still wins.
+        // Pushed after the node's own mark so they win, and before the children so
+        // content still wins.
         match child.kind {
             // ATX only: a setext heading's first line is text, so its `#` run is
             // not a marker. comrak knows which form it parsed; the run cannot tell.
@@ -258,9 +241,8 @@ fn walk(node: &TreeNode, lines: &[&str], out: &mut Vec<LineMarks>) {
             }
             Kind::Code => diff_marks(child, lines, out),
             Kind::ListItem { .. } => {
-                // The marker ends where the first child starts: comrak's column
-                // already sits after the bullet, its padding and any task checkbox.
-                // Re-deciding the checkbox with a byte scan disagreed with comrak.
+                // comrak's child column already sits past the bullet, padding and
+                // checkbox; a byte scan re-deciding the checkbox disagreed with it.
                 let l = lines.get(span.start.line - 1).copied().unwrap_or("");
                 let from = span.start.col - 1;
                 let to = child
@@ -302,8 +284,7 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// Compares whole mark lists, not `contains`: `contains` cannot see a mark
-    /// that should not be there.
+    /// Whole lists, not `contains`: `contains` cannot see a stray mark.
     fn every_case(cases: &[(&str, LineMarks)]) {
         let bad: Vec<String> = cases
             .iter()
@@ -404,8 +385,7 @@ mod tests {
     #[test]
     fn a_checkbox_needs_whitespace_after_it_to_be_one() {
         every_case(&[
-            // Not checkboxes: comrak parsed every one of these as a plain item
-            // whose text starts at the `[`.
+            // Not checkboxes: comrak leaves the `[` as text.
             ("- [x]and\n", vec![(0, 2, "list-marker")]),
             ("- [a] text\n", vec![(0, 2, "list-marker")]),
             ("- [x](b) t\n", vec![(0, 2, "list-marker"), (2, 8, "link")]),
@@ -419,7 +399,6 @@ mod tests {
             // comrak's scanner consumes exactly one space after the `]`; the
             // second belongs to the paragraph, whose text is " a".
             ("-  [x]  a\n", vec![(0, 7, "list-marker")]),
-            // No child on this line to measure against, so the byte scan answers.
             ("- [x]\n", vec![(0, 5, "list-marker")]),
             ("-\n", vec![(0, 1, "list-marker")]),
         ]);
@@ -520,8 +499,7 @@ mod tests {
     fn every_mark_stays_within_its_line() {
         let srcs = [
             "# H\n\nPara with `code`.\n\n- item\n\n> quote\n",
-            // A bare `\r` ends a line for comrak but not for `str::lines`: a line
-            // vector built from the latter runs short and marks paint the wrong text.
+            // comrak ends a line at a bare `\r`, `str::lines` does not.
             "intro\rrest\n\n# H\n\n| a | b |\r|---|---|\n\n- item\n",
         ];
         for src in srcs {
@@ -539,7 +517,6 @@ mod tests {
         }
     }
 
-    /// Asserts on the covered text: that alone shows each mark landed on its line.
     #[test]
     fn a_marker_mark_covers_the_marker_it_was_measured_from() {
         let src = "intro\rrest\n\n## Heading here\n\n- item one\n\n3. ordinal\n";
@@ -581,7 +558,6 @@ mod tests {
         let l = "- see [the\n  docs](u) now\n";
         assert_eq!(tags(l, 2), vec![(2, 10, "link")]);
         assert_eq!(tags("- title\n  ===\n", 2), vec![(2, 5, "heading")]);
-        // A lazy continuation repeats no chrome and loses nothing.
         assert_eq!(
             tags("> para [a\nlazy](u)\n", 2),
             vec![(0, 8, "quote"), (0, 8, "link")]
