@@ -16,6 +16,24 @@ use crate::wrap::{self, Row};
 
 /// At most one overlay is up: each one's key arm in `main.rs` swallows the key that would open the other.
 /// Scroll offsets live in their variant: an offset for a closed overlay means nothing.
+/// Declaration order is scrollbar precedence: where kinds share a cell, the greater one is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StopKind {
+    Annotation,
+    Step,
+    Question,
+}
+
+impl StopKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Annotation => "annotation",
+            Self::Step => "step",
+            Self::Question => "question",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overlay {
     None,
@@ -1236,25 +1254,25 @@ impl App {
 
     /// Every stop in document order, labelled by kind, for the scrollbar.
     /// De-duplicated: a ring that revisits a cell reads as a stuck key.
-    pub fn mark_positions(&self) -> Vec<(Pos, &'static str)> {
-        let mut out: Vec<(Pos, &'static str)> = self
+    pub fn mark_positions(&self) -> Vec<(Pos, StopKind)> {
+        let mut out: Vec<(Pos, StopKind)> = self
             .annotations
             .iter()
             .filter_map(|a| a.at.as_ref())
-            .map(|x| (x.span.start, "annotation"))
+            .map(|x| (x.span.start, StopKind::Annotation))
             .chain(
                 self.doc
                     .questions
                     .iter()
                     .filter(|q| self.open_question_on(q.line))
-                    .map(|&q| (q, "question")),
+                    .map(|&q| (q, StopKind::Question)),
             )
             .chain(
                 self.doc
                     .steps
                     .iter()
                     .filter(|s| self.open_step_on(s.line))
-                    .map(|&s| (s, "step")),
+                    .map(|&s| (s, StopKind::Step)),
             )
             .collect();
         out.sort_unstable_by_key(|&(p, _)| p);
@@ -1269,13 +1287,13 @@ impl App {
             .annotations
             .iter()
             .filter_map(|a| a.at.as_ref())
-            .map(|x| (x.span.start, "annotation"))
+            .map(|x| (x.span.start, StopKind::Annotation))
             .chain(
                 self.doc
                     .questions
                     .iter()
                     .filter(|q| self.open_question_on(q.line))
-                    .map(|&q| (q, "question")),
+                    .map(|&q| (q, StopKind::Question)),
             )
             .collect();
         self.goto_stop(stops, delta, "no comments or open questions");
@@ -1287,12 +1305,12 @@ impl App {
             .steps
             .iter()
             .filter(|s| self.unanswered_step_on(s.line))
-            .map(|&s| (s, "step"))
+            .map(|&s| (s, StopKind::Step))
             .collect();
         self.goto_stop(stops, delta, "no open steps");
     }
 
-    fn goto_stop(&mut self, mut stops: Vec<(Pos, &'static str)>, delta: isize, empty: &str) {
+    fn goto_stop(&mut self, mut stops: Vec<(Pos, StopKind)>, delta: isize, empty: &str) {
         stops.sort_unstable_by_key(|&(p, _)| p);
         stops.dedup_by_key(|&mut (p, _)| p);
         let here = self.cursor;
@@ -1318,7 +1336,7 @@ impl App {
         self.snap();
         // The count shows early when the set is not what you expected.
         let idx = stops.iter().position(|&(p, _)| p == target).unwrap_or(0) + 1;
-        self.status = format!("{kind} {idx}/{}", stops.len());
+        self.status = format!("{} {idx}/{}", kind.label(), stops.len());
     }
 
     fn is_whole_lines(&self, span: Span) -> bool {

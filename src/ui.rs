@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use unicode_segmentation::UnicodeSegmentation as _;
 
-use crate::app::{Anchor, App, Mode, Overlay};
+use crate::app::{Anchor, App, Mode, Overlay, StopKind};
 use crate::wrap::{cells_claimed, cells_drawn, row_end, row_start, wrap, Piece, Row};
 
 pub fn draw(f: &mut Frame, app: &mut App, scroll: &mut Anchor) {
@@ -462,36 +462,27 @@ fn draw_scrollbar(f: &mut Frame, area: Rect, app: &mut App, scroll: Anchor) {
     }
 }
 
-fn mark_glyph(kind: &str) -> (&'static str, Color) {
+const fn mark_glyph(kind: StopKind) -> (&'static str, Color) {
     match kind {
-        "question" => ("?", Color::Cyan),
-        "step" => ("▸", Color::Green),
-        _ => ("●", Color::Magenta),
+        StopKind::Question => ("?", Color::Cyan),
+        StopKind::Step => ("▸", Color::Green),
+        StopKind::Annotation => ("●", Color::Magenta),
     }
 }
 
-const fn gutter_kind(annotated: bool, question: bool, step: bool) -> Option<&'static str> {
+const fn gutter_kind(annotated: bool, question: bool, step: bool) -> Option<StopKind> {
     if annotated {
-        Some("annotation")
+        Some(StopKind::Annotation)
     } else if question {
-        Some("question")
+        Some(StopKind::Question)
     } else if step {
-        Some("step")
+        Some(StopKind::Step)
     } else {
         None
     }
 }
 
-/// Outstanding work outranks finished work; between outstanding kinds, a question outranks a step.
-fn rank(kind: &str) -> u8 {
-    match kind {
-        "question" => 3,
-        "step" => 2,
-        _ => 1,
-    }
-}
-
-fn track_marks(app: &mut App, total: usize, h: usize) -> Vec<Option<&'static str>> {
+fn track_marks(app: &mut App, total: usize, h: usize) -> Vec<Option<StopKind>> {
     let mut out = vec![None; h];
     for (pos, kind) in app.mark_positions() {
         let cell = track_cell(
@@ -502,7 +493,7 @@ fn track_marks(app: &mut App, total: usize, h: usize) -> Vec<Option<&'static str
             total,
             h,
         );
-        if out[cell].is_none_or(|held| rank(kind) > rank(held)) {
+        if out[cell].is_none_or(|held| kind > held) {
             out[cell] = Some(kind);
         }
     }
@@ -1914,8 +1905,12 @@ mod tests {
         app.editor.set("about this one");
         app.commit_comment();
 
-        let kinds: Vec<&str> = app.mark_positions().iter().map(|&(_, k)| k).collect();
-        assert_eq!(kinds, ["question", "annotation"], "both marks must exist");
+        let kinds: Vec<StopKind> = app.mark_positions().iter().map(|&(_, k)| k).collect();
+        assert_eq!(
+            kinds,
+            [StopKind::Question, StopKind::Annotation],
+            "both marks must exist"
+        );
 
         let buf = render_buf(&mut app, 40, 24);
         let marks = track_marks_on(&buf);
@@ -1949,8 +1944,12 @@ mod tests {
             "\nfiller\n".repeat(900)
         );
         let mut app = App::open("r.md".into(), &src, Format::Markdown);
-        let kinds: Vec<&str> = app.mark_positions().iter().map(|&(_, k)| k).collect();
-        assert_eq!(kinds, ["step", "step", "question"], "all three must exist");
+        let kinds: Vec<StopKind> = app.mark_positions().iter().map(|&(_, k)| k).collect();
+        assert_eq!(
+            kinds,
+            [StopKind::Step, StopKind::Step, StopKind::Question],
+            "all three must exist"
+        );
 
         let buf = render_buf(&mut app, 40, 24);
         let marks = track_marks_on(&buf);
