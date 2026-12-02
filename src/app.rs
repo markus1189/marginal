@@ -515,7 +515,6 @@ impl App {
         &self.doc
     }
 
-    /// Consumes `self`: the label is part of the document, fixed once running.
     #[must_use]
     pub fn with_label(mut self, label: Option<String>) -> Self {
         self.doc.label = label;

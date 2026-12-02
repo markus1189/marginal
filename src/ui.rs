@@ -275,11 +275,10 @@ fn draw_source(f: &mut Frame, area: Rect, app: &mut App, scroll: &mut Anchor) {
             if idx == viewport {
                 break;
             }
-            // Number and dot on the first row only; the selection bar on every row.
-            let head = k == 0;
+            let line_start = k == 0;
             gutter.push(Line::from(vec![
                 Span::styled(
-                    if head {
+                    if line_start {
                         format!("{lineno:>lineno_w$}")
                     } else {
                         " ".repeat(lineno_w)
@@ -293,7 +292,7 @@ fn draw_source(f: &mut Frame, area: Rect, app: &mut App, scroll: &mut Anchor) {
                 // Not trailing the text: a truncated line would hide the dot.
                 // A step yields to a question on its line. Single-width glyphs: the gutter is a fixed two cells.
                 Span::styled(
-                    if head { glyph } else { " " },
+                    if line_start { glyph } else { " " },
                     Style::default()
                         .fg(glyph_colour)
                         .add_modifier(Modifier::BOLD),
@@ -312,7 +311,7 @@ fn draw_source(f: &mut Frame, area: Rect, app: &mut App, scroll: &mut Anchor) {
                 ),
             ]));
 
-            let mut spans = if k == 0 || pad.is_empty() {
+            let mut spans = if line_start || pad.is_empty() {
                 Vec::new()
             } else {
                 vec![Span::raw(pad.clone())]
