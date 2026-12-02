@@ -1,14 +1,13 @@
 //! The `?` overlay: every Normal-mode key, grouped, over the source view.
 //!
-//! `KEYS` below is the one list of bindings the program shows, and the README's
-//! Keys table is the one list it documents. A test reads the README and fails
-//! when the two name different keys, so adding a binding to one and not the
-//! other fails `cargo test` rather than rotting the documentation. The
-//! descriptions may be shorter than the README's; the key cells may not differ.
+//! `KEYS` is the list of bindings the program shows, and the README's Keys table
+//! is the list it documents. A test fails when the two name different keys, so a
+//! binding added to one and not the other fails `cargo test` instead of rotting
+//! the documentation. Descriptions may be shorter than the README's; key cells
+//! may not differ.
 //!
-//! Kept out of `ui.rs` on purpose: the overlay shares nothing with the source
-//! view but `Frame`, and a module of its own keeps the table and its drift test
-//! next to each other.
+//! Kept out of `ui.rs`: the overlay shares nothing with the source view but
+//! `Frame`.
 
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -19,8 +18,11 @@ use ratatui::Frame;
 use crate::app::{App, Overlay};
 use crate::wrap::{cells_claimed, wrap};
 
-/// `(group, [(key, what it does)])`, in the order the overlay shows them. The
-/// key strings are the README's Keys column with the backticks taken out.
+/// A description needs this many cells beside the widest key to share its row.
+/// Narrower, each key heads its own rows, because a description squeezed into a
+/// handful of cells is a column of word fragments.
+const MIN_DESCRIPTION: usize = 16;
+
 pub const KEYS: [(&str, &[(&str, &str)]); 5] = [
     (
         "move",
@@ -78,7 +80,6 @@ pub const KEYS: [(&str, &[(&str, &str)]); 5] = [
     ("quit", &[("q, C-c / Q", "quit / abort, send nothing")]),
 ];
 
-/// Widest key cell, which is where every description starts.
 fn key_width() -> usize {
     KEYS.iter()
         .flat_map(|(_, keys)| keys.iter())
@@ -87,19 +88,13 @@ fn key_width() -> usize {
         .unwrap_or(0)
 }
 
-/// The overlay's rows at `width` inner cells.
-///
-/// Two columns where a description gets at least 16 cells beside the widest
-/// key; below that each key is on a row of its own and its description on the
-/// rows under it, because a description squeezed into six cells beside its key
-/// is a column of word fragments.
 fn rows(width: usize) -> Vec<Line<'static>> {
     let kw = key_width();
     let key_style = Style::default().fg(Color::Magenta);
     let head_style = Style::default()
         .fg(Color::Yellow)
         .add_modifier(Modifier::BOLD);
-    let side_by_side = width >= 2 + kw + 2 + 16;
+    let side_by_side = width >= 2 + kw + 2 + MIN_DESCRIPTION;
     let mut out = Vec::new();
     for (i, (group, keys)) in KEYS.iter().enumerate() {
         if i > 0 {
@@ -128,7 +123,6 @@ fn rows(width: usize) -> Vec<Line<'static>> {
     out
 }
 
-/// The first title in `choices` that fits a border `width` cells wide, or none.
 fn fitting(choices: &[String], width: usize) -> String {
     choices
         .iter()
@@ -137,10 +131,8 @@ fn fitting(choices: &[String], width: usize) -> String {
         .unwrap_or_default()
 }
 
-/// Draw the overlay centred on `area`, clamping the help overlay's scroll to what
-/// the rows at this size allow. The scroll is clamped here and not in `App`
-/// because only the renderer knows how many rows there are — the same reason
-/// `Geometry::peek_rows` is published by the peek overlay.
+/// Clamps the scroll here, not in `App`: only the renderer knows how many rows
+/// there are, as with `Geometry::peek_rows`.
 pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
     let Overlay::Help { scroll } = app.overlay else {
         return;
@@ -177,7 +169,6 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
             ],
             w,
         );
-        // The count says there is more; the bottom border says which way.
         let more = if end < all.len() && top > 0 {
             " ↑↓ more "
         } else if end < all.len() {
@@ -206,10 +197,9 @@ mod tests {
 
     /// The key cells of the README's `## Keys` table, backticks removed.
     ///
-    /// Read at run time, not with `include_str!`: the clippy, fmt and machete
-    /// checks build from a fileset without the README, deliberately, so that a
-    /// prose edit does not re-run them — and `include_str!` would fail to
-    /// compile there. The `build` check, which runs this test, carries it.
+    /// Read at run time: the clippy, fmt and machete checks build without the
+    /// README, so `include_str!` would not compile there. The `build` check runs
+    /// this test.
     fn readme_keys() -> Vec<String> {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/README.md");
         let readme = std::fs::read_to_string(path)
@@ -222,7 +212,7 @@ mod tests {
             .lines()
             .skip_while(|l| !l.starts_with('|'))
             .take_while(|l| l.starts_with('|'))
-            .skip(2) // header and delimiter row
+            .skip(2)
             .map(|l| l.split('|').nth(1).unwrap_or("").trim().replace('`', ""))
             .collect()
     }
@@ -269,8 +259,6 @@ mod tests {
         app
     }
 
-    /// Everything fits at 120x40: every group heading and every key, and no
-    /// claim that there is more.
     #[test]
     fn at_120x40_every_key_is_on_screen() {
         let mut app = open();
@@ -285,8 +273,6 @@ mod tests {
         assert!(!screen.contains("more"), "{screen}");
     }
 
-    /// 80x24 does not hold the whole list, so it says how much it shows and
-    /// that there is more below — and `j` gets to the end of it.
     #[test]
     fn at_80x24_it_scrolls_and_says_so() {
         let mut app = open();
@@ -315,8 +301,6 @@ mod tests {
         assert_eq!(app.overlay, Overlay::Help { scroll: before - 1 });
     }
 
-    /// 40x12: too narrow for two columns, so each key heads its own rows; the
-    /// frame still says there is more, and nothing panics.
     #[test]
     fn at_40x12_it_stacks_and_still_says_there_is_more() {
         let mut app = open();
@@ -331,7 +315,6 @@ mod tests {
         assert!(screen.contains("q, C-c"), "{screen}");
     }
 
-    /// Down to nothing at all: every size renders without a panic.
     #[test]
     fn no_terminal_size_panics() {
         for w in 1..=50 {
