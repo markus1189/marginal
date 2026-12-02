@@ -26,7 +26,7 @@ pub fn draw(f: &mut Frame, app: &mut App, scroll: &mut Anchor) {
                   `allow` so the build breaks if this stops being the only lossy \
                   cast in the crate."
     )]
-    let input_h = if app.mode == Mode::Input {
+    let input_h = if matches!(app.mode, Mode::Input(_)) {
         (app.editor.rows().len().clamp(1, 8) + 2) as u16
     } else {
         0
@@ -41,7 +41,7 @@ pub fn draw(f: &mut Frame, app: &mut App, scroll: &mut Anchor) {
     .split(f.area());
 
     draw_source(f, chunks[0], app, scroll);
-    if app.mode == Mode::Input {
+    if matches!(app.mode, Mode::Input(_)) {
         draw_input(f, chunks[1], app);
     }
     if annotations_h > 0 {
@@ -1304,7 +1304,7 @@ fn status_floor(table: &[&str]) -> usize {
 
 fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     let width = usize::from(area.width);
-    let table: &[&str] = if app.mode == Mode::Input {
+    let table: &[&str] = if matches!(app.mode, Mode::Input(_)) {
         &INPUT_KEYS
     } else if app.peek {
         &PEEK_KEYS

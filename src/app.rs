@@ -23,10 +23,11 @@ use crate::highlight::LineMarks;
 use crate::table::{self, Tables};
 use crate::wrap::{self, Row};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
     Normal,
-    Input,
+    /// Typing a comment, and what `Enter` files it as.
+    Input(Target),
 }
 
 /// What the comment being typed becomes when `Enter` commits it.
@@ -188,8 +189,6 @@ pub struct App {
     pub sel: Sel,
     pub annotations: Vec<Annotation>,
     pub mode: Mode,
-    /// What `commit_comment` files the editor's text as.
-    pub target: Target,
     pub editor: Editor,
     /// What `.` repeats: the last text committed by any route, typed, answered
     /// or edited. Not the editor history's newest entry, which can be a
@@ -603,7 +602,6 @@ impl App {
             sel: Sel::Here,
             annotations: Vec::new(),
             mode: Mode::Normal,
-            target: Target::Selection,
             editor: Editor::default(),
             last_comment: None,
             status: String::new(),
@@ -1190,8 +1188,7 @@ impl App {
         if !self.can_annotate() {
             return;
         }
-        self.mode = Mode::Input;
-        self.target = Target::Selection;
+        self.mode = Mode::Input(Target::Selection);
         self.editor.start_fresh();
     }
 
@@ -1273,8 +1270,7 @@ impl App {
     }
 
     pub fn begin_general(&mut self) {
-        self.mode = Mode::Input;
-        self.target = Target::General;
+        self.mode = Mode::Input(Target::General);
         self.editor.start_fresh();
     }
 
@@ -1288,8 +1284,7 @@ impl App {
     /// Reopen annotation `i` in the comment editor with its text in place.
     fn begin_edit(&mut self, i: usize) {
         let text = self.annotations[i].text.clone();
-        self.target = Target::Edit(self.annotations[i].id.clone());
-        self.mode = Mode::Input;
+        self.mode = Mode::Input(Target::Edit(self.annotations[i].id.clone()));
         self.editor.start_fresh();
         self.editor.set(&text);
     }
@@ -1315,9 +1310,9 @@ impl App {
 
     /// What the comment box is about to comment on, for its title.
     pub fn input_subject(&self) -> String {
-        match &self.target {
-            Target::General => return "general comment on the whole document".into(),
-            Target::Edit(id) => {
+        match &self.mode {
+            Mode::Input(Target::General) => return "general comment on the whole document".into(),
+            Mode::Input(Target::Edit(id)) => {
                 let Some(a) = self.annotations.iter().find(|a| &a.id == id) else {
                     return format!("edit {id}");
                 };
@@ -1331,7 +1326,7 @@ impl App {
                     format!("edit {id} on {} L{from}-{to}", at.block_kind)
                 };
             }
-            Target::Selection => {}
+            Mode::Input(Target::Selection) | Mode::Normal => {}
         }
         let range = match self.selection() {
             Some(s) if s.start.line == s.end.line && s.start.col == 1 => {
@@ -1348,8 +1343,9 @@ impl App {
 
     pub fn commit_comment(&mut self) {
         let text = trim_blank_lines(self.editor.text()).to_string();
-        self.mode = Mode::Normal;
-        let target = std::mem::replace(&mut self.target, Target::Selection);
+        let Mode::Input(target) = std::mem::replace(&mut self.mode, Mode::Normal) else {
+            return;
+        };
         if let Target::Edit(id) = target {
             self.commit_edit(&id, text);
             return;
@@ -1414,18 +1410,17 @@ impl App {
     }
 
     pub fn cancel_input(&mut self) {
-        self.mode = Mode::Normal;
+        let mode = std::mem::replace(&mut self.mode, Mode::Normal);
         // An edit abandoned untouched is not a draft: its text is still the
         // annotation's, and filing it in the history would only offer back what
         // `e` reopens anyway.
-        let untouched_edit = match &self.target {
-            Target::Edit(id) => self
+        let untouched_edit = match &mode {
+            Mode::Input(Target::Edit(id)) => self
                 .annotations
                 .iter()
                 .any(|a| &a.id == id && a.text == self.editor.text()),
             _ => false,
         };
-        self.target = Target::Selection;
         self.status = if untouched_edit {
             self.editor.start_fresh();
             "cancelled".into()
@@ -3316,12 +3311,12 @@ https://example.dev/a/very/long/path in it as well.
     fn a_general_comment_works_on_an_empty_file_and_can_be_cancelled() {
         let mut a = App::open("empty.md".into(), "", Format::Markdown);
         a.begin_general();
-        assert_eq!(a.mode, Mode::Input);
+        assert_eq!(a.mode, Mode::Input(Target::General));
         assert!(a.input_subject().contains("whole document"));
         a.editor.set("this file should not be empty");
         a.cancel_input();
         assert!(a.annotations.is_empty());
-        assert_eq!(a.target, Target::Selection);
+        assert_eq!(a.mode, Mode::Normal);
 
         general(&mut a, "this file should not be empty");
         let out = a.result();
@@ -3333,7 +3328,7 @@ https://example.dev/a/very/long/path in it as well.
         // leave the next `Enter` filing a span comment as general.
         general(&mut a, "  ");
         assert_eq!(a.annotations.len(), 1);
-        assert_eq!(a.target, Target::Selection);
+        assert_eq!(a.mode, Mode::Normal);
     }
 
     /// `e` reopens the annotation `x` would remove, prefilled; `Enter` keeps
@@ -3350,7 +3345,7 @@ https://example.dev/a/very/long/path in it as well.
         let before: Vec<Annotation> = a.annotations.clone();
 
         a.edit_at_cursor();
-        assert_eq!(a.mode, Mode::Input);
+        assert_eq!(a.mode, Mode::Input(Target::Edit("a2".into())));
         assert_eq!(a.editor.text(), "newer on the same line", "prefilled");
         assert!(
             a.input_subject().starts_with("edit a2"),
@@ -3369,7 +3364,7 @@ https://example.dev/a/very/long/path in it as well.
         assert_eq!(new.text, "  rewritten\n  twice");
         assert_eq!(a.annotations[0].text, "older", "the other one is untouched");
         assert_eq!(a.status, "a2 updated");
-        assert_eq!(a.target, Target::Selection);
+        assert_eq!(a.mode, Mode::Normal);
     }
 
     #[test]
@@ -3380,7 +3375,7 @@ https://example.dev/a/very/long/path in it as well.
         a.editor.set("half-typed replacement");
         a.cancel_input();
         assert_eq!(a.annotations[0].text, "keep me");
-        assert_eq!(a.target, Target::Selection);
+        assert_eq!(a.mode, Mode::Normal);
         // …and the next plain comment is a new annotation, not an edit.
         a.move_block(1);
         commit(&mut a, "fresh");

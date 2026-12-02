@@ -852,8 +852,8 @@ fn handle_event(app: &mut App, ev: Event) {
 /// is no text to put it in, and replaying it as keys is the bug bracketed paste
 /// exists to prevent — so it is dropped whole, with a word on the status line.
 fn handle_paste(app: &mut App, s: &str) {
-    match app.mode {
-        Mode::Input => app.editor.paste(s),
+    match &app.mode {
+        Mode::Input(_) => app.editor.paste(s),
         Mode::Normal => app.status = "paste ignored".into(),
     }
 }
@@ -878,9 +878,9 @@ fn handle_key(app: &mut App, k: KeyEvent) {
         app.abort = Abort::No;
     }
 
-    match app.mode {
+    match &app.mode {
         // Readline bindings, as bash has trained everyone to expect.
-        Mode::Input => {
+        Mode::Input(_) => {
             let e = &mut app.editor;
             match code {
                 KeyCode::Enter => app.commit_comment(),
@@ -1044,7 +1044,7 @@ fn handle_key(app: &mut App, k: KeyEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::Sel;
+    use crate::app::{Sel, Target};
 
     fn tmp(name: &str) -> std::path::PathBuf {
         let mut p = std::env::temp_dir();
@@ -1461,7 +1461,7 @@ mod tests {
         KeyEvent::new(KeyCode::Char(c), m)
     }
 
-    /// `ctrl` was bound at function scope but `alt` only inside the `Mode::Input`
+    /// `ctrl` was bound at function scope but `alt` only inside the `Mode::Input(Target::Selection)`
     /// arm, and the peek and Normal arms match on `code` alone. So every ALT
     /// chord fell through to its unmodified binding: `M-x` removed an annotation
     /// with no undo and no confirmation, and `M-q` quit.
@@ -1601,7 +1601,7 @@ mod tests {
             // can turn it into an ordinary keystroke.
             let mut app = App::open("t.md".into(), DOC, Format::Markdown);
             handle_key(&mut app, key('c', KeyModifiers::NONE));
-            assert_eq!(app.mode, Mode::Input, "setup failed");
+            assert_eq!(app.mode, Mode::Input(Target::Selection), "setup failed");
             app.editor.set("draft");
             handle_key(&mut app, key('c', m));
             assert_eq!(
@@ -1642,7 +1642,11 @@ mod tests {
             if m.contains(KeyModifiers::CONTROL) {
                 assert!(app.quit, "C-c with {m:?} is the exit");
             } else {
-                assert_eq!(app.mode == Mode::Input, bare, "c with {m:?}");
+                assert_eq!(
+                    app.mode == Mode::Input(Target::Selection),
+                    bare,
+                    "c with {m:?}"
+                );
             }
         }
 
@@ -1670,7 +1674,7 @@ mod tests {
             let m = KeyModifiers::from_bits_truncate(bits);
             let mut app = App::open("t.md".into(), DOC, Format::Markdown);
             handle_key(&mut app, key('c', KeyModifiers::NONE));
-            assert_eq!(app.mode, Mode::Input, "setup failed");
+            assert_eq!(app.mode, Mode::Input(Target::Selection), "setup failed");
             handle_key(&mut app, key('Z', m));
             assert_eq!(
                 app.editor.text() == "Z",
@@ -1774,7 +1778,7 @@ mod tests {
         assert_eq!(app.annotations.len(), 1, "setup failed");
 
         handle_key(&mut app, key('c', KeyModifiers::NONE));
-        assert_eq!(app.mode, Mode::Input, "setup failed");
+        assert_eq!(app.mode, Mode::Input(Target::Selection), "setup failed");
         app.editor.set(INPUT_TEXT);
         for _ in 0..(INPUT_TEXT.len() - INPUT_CURSOR) {
             app.editor.left();
@@ -1790,7 +1794,7 @@ mod tests {
     /// the suite, and so would `M-f` moving left. The editor's own tests cannot
     /// see it — they call the methods, and it is the wiring that is unproven.
     ///
-    /// One row per arm of the `Mode::Input` match, in the order they appear
+    /// One row per arm of the `Mode::Input(Target::Selection)` match, in the order they appear
     /// there. `C-n` and `Down` need a `C-p` first: with nothing being browsed
     /// they are documented no-ops, and a row asserting "nothing happened" would
     /// pass just as well if they were unbound.
@@ -1817,175 +1821,175 @@ mod tests {
                 vec![chord('j', ctrl)],
                 "alpha be\nta gamma",
                 (1, 0),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "C-a",
                 vec![chord('a', ctrl)],
                 INPUT_TEXT,
                 (0, 0),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "C-e",
                 vec![chord('e', ctrl)],
                 INPUT_TEXT,
                 (0, 16),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "C-b",
                 vec![chord('b', ctrl)],
                 INPUT_TEXT,
                 (0, 7),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "C-f",
                 vec![chord('f', ctrl)],
                 INPUT_TEXT,
                 (0, 9),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "C-d",
                 vec![chord('d', ctrl)],
                 "alpha bea gamma",
                 (0, 8),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "C-k",
                 vec![chord('k', ctrl)],
                 "alpha be",
                 (0, 8),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "C-u",
                 vec![chord('u', ctrl)],
                 "ta gamma",
                 (0, 0),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "C-w",
                 vec![chord('w', ctrl)],
                 "alpha ta gamma",
                 (0, 6),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "C-h",
                 vec![chord('h', ctrl)],
                 "alpha bta gamma",
                 (0, 7),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "C-p",
                 vec![chord('p', ctrl)],
                 "older note",
                 (0, 10),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "C-p C-n",
                 vec![chord('p', ctrl), chord('n', ctrl)],
                 INPUT_TEXT,
                 (0, 16),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "M-b",
                 vec![chord('b', alt)],
                 INPUT_TEXT,
                 (0, 6),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "M-f",
                 vec![chord('f', alt)],
                 INPUT_TEXT,
                 (0, 10),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "M-d",
                 vec![chord('d', alt)],
                 "alpha be gamma",
                 (0, 8),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "M-Backspace",
                 vec![KeyEvent::new(KeyCode::Backspace, alt)],
                 "alpha ta gamma",
                 (0, 6),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "Backspace",
                 vec![plain(KeyCode::Backspace)],
                 "alpha bta gamma",
                 (0, 7),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "Delete",
                 vec![plain(KeyCode::Delete)],
                 "alpha bea gamma",
                 (0, 8),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "Left",
                 vec![plain(KeyCode::Left)],
                 INPUT_TEXT,
                 (0, 7),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "Right",
                 vec![plain(KeyCode::Right)],
                 INPUT_TEXT,
                 (0, 9),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "Home",
                 vec![plain(KeyCode::Home)],
                 INPUT_TEXT,
                 (0, 0),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "End",
                 vec![plain(KeyCode::End)],
                 INPUT_TEXT,
                 (0, 16),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "Up",
                 vec![plain(KeyCode::Up)],
                 "older note",
                 (0, 10),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "Up Down",
                 vec![plain(KeyCode::Up), plain(KeyCode::Down)],
                 INPUT_TEXT,
                 (0, 16),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
             (
                 "Z",
                 vec![chord('Z', KeyModifiers::SHIFT)],
                 "alpha beZta gamma",
                 (0, 9),
-                Mode::Input,
+                Mode::Input(Target::Selection),
             ),
         ];
 
@@ -2164,9 +2168,13 @@ mod tests {
     fn a_multi_line_paste_is_comment_text_not_keystrokes() {
         let mut app = annotated();
         handle_key(&mut app, key('c', KeyModifiers::NONE));
-        assert_eq!(app.mode, Mode::Input, "setup failed");
+        assert_eq!(app.mode, Mode::Input(Target::Selection), "setup failed");
         handle_event(&mut app, Event::Paste("see:\r\nxx\rq".into()));
-        assert_eq!(app.mode, Mode::Input, "the paste committed the comment");
+        assert_eq!(
+            app.mode,
+            Mode::Input(Target::Selection),
+            "the paste committed the comment"
+        );
         assert_eq!(app.editor.text(), "see:\nxx\nq");
         assert_eq!(app.annotations.len(), 1, "the paste removed an annotation");
         assert!(!app.quit, "the paste quit");
