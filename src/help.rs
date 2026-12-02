@@ -1,13 +1,5 @@
-//! The `?` overlay: every Normal-mode key, grouped, over the source view.
-//!
-//! `KEYS` is the list of bindings the program shows, and the README's Keys table
-//! is the list it documents. A test fails when the two name different keys, so a
-//! binding added to one and not the other fails `cargo test` instead of rotting
-//! the documentation. Descriptions may be shorter than the README's; key cells
-//! may not differ.
-//!
-//! Kept out of `ui.rs`: the overlay shares nothing with the source view but
-//! `Frame`.
+//! `KEYS` and the README's `## Keys` table must list the same key cells;
+//! descriptions may differ. A test enforces it.
 
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -18,9 +10,7 @@ use ratatui::Frame;
 use crate::app::{App, Overlay};
 use crate::wrap::{cells_claimed, wrap};
 
-/// A description needs this many cells beside the widest key to share its row.
-/// Narrower, each key heads its own rows, because a description squeezed into a
-/// handful of cells is a column of word fragments.
+/// Below this, a description wraps into word fragments, so each key heads its own rows.
 const MIN_DESCRIPTION: usize = 16;
 
 pub const KEYS: [(&str, &[(&str, &str)]); 5] = [
@@ -131,8 +121,7 @@ fn fitting(choices: &[String], width: usize) -> String {
         .unwrap_or_default()
 }
 
-/// Clamps the scroll here, not in `App`: only the renderer knows how many rows
-/// there are, as with `Geometry::peek_rows`.
+/// Clamps scroll here, not in `App`: only the renderer knows the row count.
 pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
     let Overlay::Help { scroll } = app.overlay else {
         return;
@@ -197,9 +186,8 @@ mod tests {
 
     /// The key cells of the README's `## Keys` table, backticks removed.
     ///
-    /// Read at run time: the clippy, fmt and machete checks build without the
-    /// README, so `include_str!` would not compile there. The `build` check runs
-    /// this test.
+    /// Read at run time: `include_str!` would break the clippy, fmt and machete
+    /// checks, which build without the README.
     fn readme_keys() -> Vec<String> {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/README.md");
         let readme = std::fs::read_to_string(path)
@@ -291,8 +279,7 @@ mod tests {
         assert!(screen.contains("↑ more"), "{screen}");
         assert!(!screen.contains("↓"), "scrolled to the end: {screen}");
 
-        // Clamped, so one `k` moves the view at once rather than paying back
-        // the 200 presses past the end first.
+        // Clamped: one `k` moves at once, not after paying back the 200 presses.
         let Overlay::Help { scroll: before } = app.overlay else {
             panic!("help is closed");
         };
