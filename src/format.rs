@@ -1,22 +1,18 @@
 //! Which backend owns a file, and the one place that decides.
 //!
-//! Everything downstream of a parse consumes the same four artifacts — a flat
-//! unit list, a containment tree, per-line syntax marks, and question
-//! positions — so a *format* is exactly the code that produces them and nothing
-//! else. `blocks::questions` is not among them on purpose: it reads the tree, so
-//! it is written once and works for any backend that fills one in.
+//! A backend is the code that produces what everything downstream consumes: a
+//! flat unit list, a containment tree and per-line marks. `blocks::questions` is
+//! not one of them on purpose: it reads the tree, so it is written once for
+//! every backend.
 //!
 //! Two backends today. `blocks` is markdown, through comrak, and is the only
-//! thing in the crate that knows comrak exists. `plain` is the fallback, and
-//! knows nothing at all.
+//! thing in the crate that knows comrak exists. `plain` knows nothing at all.
 
 use crate::blocks::{Block, TreeNode};
 use crate::highlight::LineMarks;
 use crate::{blocks, highlight, plain};
 
-/// Every format name `--format` accepts, in the order the usage text lists
-/// them. One list, so a name the parser takes and the message a typo gets
-/// cannot drift apart.
+/// Offered in the usage text and the typo message. `from_name` must accept each.
 pub const NAMES: [&str; 2] = ["markdown", "plain"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -27,25 +23,19 @@ pub enum Format {
 }
 
 impl Format {
-    /// The format a path's extension names — and `Plain` for every extension no
+    /// The format a path's extension claims, and `Plain` for every extension no
     /// backend claims, including none at all.
     ///
-    /// Markdown is the special case here, not the default, and that is a change
-    /// from opening every file through comrak. A `.tex` file parsed as markdown
-    /// is not a degraded parse, it is a wrong one: `#` starts no heading in
-    /// LaTeX, `_` marks no emphasis, and a unit list built from those puts
-    /// comments on lines the reviewer never selected. Plain is the honest floor.
+    /// Markdown is claimed, not defaulted to. A `.tex` file parsed as markdown
+    /// is a wrong parse, not a degraded one: `#` starts no LaTeX heading and `_`
+    /// marks no emphasis, so comments land on lines the reviewer never selected.
     ///
-    /// Extension, never content sniffing. A `.tex` file whose first paragraph
-    /// happens to look like a markdown list is still LaTeX, and a heuristic that
-    /// disagreed would be unpredictable in exactly the case where it mattered.
-    /// `--format` is the override, and it is the answer for a file with no
-    /// extension — including the temp files a launcher opens, though both
-    /// launchers in this tree name theirs `.md` today.
+    /// Extension only, never content sniffing: a `.tex` file that looks like a
+    /// markdown list is still LaTeX, and a heuristic that disagreed would be
+    /// unpredictable exactly where it mattered. `--format` overrides this, and is
+    /// the answer for a file with no extension.
     ///
-    /// The markdown list is the spellings editors and static-site tools treat
-    /// as plain markdown. `.mdx` is deliberately not one: it is JSX embedded in
-    /// markdown, and comrak would read its components as HTML blocks and its
+    /// `.mdx` is not claimed: comrak would read its JSX as HTML blocks and its
     /// expressions as text.
     pub fn of_path(path: &str) -> Self {
         let ext = std::path::Path::new(path)
@@ -59,7 +49,6 @@ impl Format {
         }
     }
 
-    /// The `--format` spelling, or `None` for a name no backend answers to.
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "markdown" => Some(Self::Markdown),
@@ -68,7 +57,6 @@ impl Format {
         }
     }
 
-    /// The flat navigation units.
     pub fn parse(self, src: &str) -> Vec<Block> {
         match self {
             Self::Markdown => blocks::parse(src),
@@ -76,7 +64,6 @@ impl Format {
         }
     }
 
-    /// The containment hierarchy.
     pub fn parse_tree(self, src: &str) -> TreeNode {
         match self {
             Self::Markdown => blocks::parse_tree(src),
@@ -84,10 +71,9 @@ impl Format {
         }
     }
 
-    /// Per-line syntax marks. Takes the tree the caller already built rather
-    /// than parsing a second time — the markdown backend derives its marks from
-    /// exactly that tree, and a backend that re-parsed could disagree with the
-    /// spans everything else is using.
+    /// Takes the tree the caller already built rather than parsing again: the
+    /// markdown marks come from that tree, and a second parse could disagree
+    /// with the spans everything else uses.
     pub fn marks(self, tree: &TreeNode, src: &str) -> Vec<LineMarks> {
         match self {
             Self::Markdown => highlight::marks(tree, src),
@@ -129,8 +115,6 @@ mod tests {
         }
     }
 
-    /// `NAMES` is what a typo is offered, so a name listed there and not
-    /// accepted would advertise a format that does not exist.
     #[test]
     fn every_advertised_name_parses_and_an_unknown_one_is_rejected() {
         for name in NAMES {
@@ -141,9 +125,6 @@ mod tests {
         }
     }
 
-    /// The dispatch is the whole module, so the test that matters is that the
-    /// arms differ: both backends answer, and they answer differently on input
-    /// where markdown structure is real.
     #[test]
     fn the_two_backends_are_actually_different_parsers() {
         let src = "# Heading\n- item one\n- item two\n";
