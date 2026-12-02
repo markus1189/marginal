@@ -1,23 +1,6 @@
-//! The comment editor: a small multi-line buffer with readline bindings.
-//!
-//! Byte-indexed, and every cursor move lands on a character boundary. Two word
-//! definitions, on purpose, matching readline: `C-w` is whitespace-delimited and
-//! eats punctuation; `M-DEL`, `M-d`, `M-b` and `M-f` are alphanumeric. No kill
-//! ring: killed text is gone.
-//!
-//! # History and the draft slot
-//!
-//! As in readline, the line being composed sits in a slot below the history, so
-//! recalling an entry never costs the draft:
-//!
-//! * The first `C-p` that leaves the draft parks it; nothing typed afterwards
-//!   overwrites it.
-//! * `C-n` past the newest entry restores it and empties the slot. `submit` and
-//!   `start_fresh` empty it too.
-//! * `cancel` moves the parked draft and the composed buffer into the history.
-//! * An edit to a recalled entry ends browsing but not the slot. The edit lives
-//!   only while you stay on the entry; walking away discards it. This is a
-//!   deliberate simplification, since losing the draft would be data loss.
+//! Every cursor move lands on a character boundary. `C-w` is whitespace-delimited
+//! and `M-DEL`/`M-d`/`M-b`/`M-f` are alphanumeric, matching readline: do not unify
+//! them.
 
 #[derive(Debug, Default)]
 pub struct Editor {
@@ -27,8 +10,8 @@ pub struct Editor {
     history: Vec<String>,
     /// `None` while editing; `Some(i)` while browsing history.
     browsing: Option<usize>,
-    /// The parked draft, from the `C-p` that parks it until the `C-n` that
-    /// restores it. Separate from `browsing`: an edit ends browsing, not parking.
+    /// The draft parked by `C-p`, restored by `C-n`. Separate from `browsing`: an
+    /// edit ends browsing, not parking.
     stash: Option<String>,
 }
 
@@ -67,17 +50,14 @@ impl Editor {
         out
     }
 
-    /// Adds `text` to the recall history without putting it in the buffer.
     pub fn remember(&mut self, text: &str) {
         if !text.trim().is_empty() && self.history.last().map(String::as_str) != Some(text) {
             self.history.push(text.to_string());
         }
     }
 
-    /// Abandons the comment into the history instead of losing it: the parked
-    /// draft and the composed buffer become entries, so the next `C-p` recalls
-    /// them. An untouched recall is skipped, since the history holds it already.
-    /// Returns whether anything was kept.
+    /// Keeps the parked draft and the composed text in history rather than
+    /// discarding them. An untouched recall is skipped: history already holds it.
     pub fn cancel(&mut self) -> bool {
         let untouched_recall = self
             .browsing
@@ -154,12 +134,10 @@ impl Editor {
         self.cursor = self.next(self.cursor);
     }
 
-    /// `C-a`
     pub fn home(&mut self) {
         self.cursor = self.line_start();
     }
 
-    /// `C-e`
     pub fn end(&mut self) {
         self.cursor = self.line_end();
     }
@@ -177,7 +155,7 @@ impl Editor {
         true
     }
 
-    /// Down: the mirror of `up`; `false` on the last row.
+    /// `false` on the last row.
     pub fn down(&mut self) -> bool {
         let end = self.line_end();
         if end == self.text.len() {
@@ -199,7 +177,6 @@ impl Editor {
             .map_or(end, |(i, _)| start + i)
     }
 
-    /// `M-b`
     pub fn word_left(&mut self) {
         let mut i = self.cursor;
         while i > 0 && !self.char_before(i).is_some_and(is_word) {
@@ -211,7 +188,6 @@ impl Editor {
         self.cursor = i;
     }
 
-    /// `M-f`
     pub fn word_right(&mut self) {
         let mut i = self.cursor;
         let n = self.text.len();
@@ -228,9 +204,8 @@ impl Editor {
         self.browsing = None;
     }
 
-    /// Deletes `start..end` and leaves the cursor at `start`. Ends browsing only
-    /// when something was deleted: a kill aimed at an empty range is no edit, and
-    /// ending browsing there would strand the parked draft.
+    /// Ends browsing only when something was deleted: ending it on an empty kill
+    /// would strand the parked draft.
     fn kill_range(&mut self, start: usize, end: usize) {
         if start >= end {
             return;
@@ -246,10 +221,9 @@ impl Editor {
         self.browsing_off();
     }
 
-    /// A bracketed paste, arriving as one string. Line endings become `\n` (a
-    /// terminal sends `\r` for Enter inside a paste, and CRLF keeps both). Control
-    /// characters other than tab are dropped: an escape sequence copied from a
-    /// terminal does not belong in a comment the agent reads as markdown.
+    /// A terminal sends `\r` for Enter inside a paste and CRLF keeps both, so
+    /// `\r\n` is replaced first. Control characters other than tab are dropped, so
+    /// pasted escape sequences never reach the comment.
     pub fn paste(&mut self, s: &str) {
         let clean: String = s
             .replace("\r\n", "\n")
@@ -265,7 +239,6 @@ impl Editor {
         self.browsing_off();
     }
 
-    /// `C-j`
     pub fn newline(&mut self) {
         self.insert('\n');
     }
@@ -274,7 +247,6 @@ impl Editor {
         self.kill_range(self.prev(self.cursor), self.cursor);
     }
 
-    /// `C-d`
     pub fn delete_forward(&mut self) {
         self.kill_range(self.cursor, self.next(self.cursor));
     }
@@ -295,7 +267,6 @@ impl Editor {
         self.kill_range(self.line_start(), self.cursor);
     }
 
-    /// `C-w` — whitespace-delimited, so it takes punctuation with it.
     pub fn kill_word_back_ws(&mut self) {
         let mut i = self.cursor;
         while i > 0 && self.char_before(i).is_some_and(char::is_whitespace) {
@@ -307,14 +278,12 @@ impl Editor {
         self.kill_range(i, self.cursor);
     }
 
-    /// `M-DEL`
     pub fn kill_word_back(&mut self) {
         let start = self.cursor;
         self.word_left();
         self.kill_range(self.cursor, start);
     }
 
-    /// `M-d`
     pub fn kill_word_forward(&mut self) {
         let start = self.cursor;
         self.word_right();
@@ -323,7 +292,6 @@ impl Editor {
         self.kill_range(start, end);
     }
 
-    /// `C-p`
     pub fn history_prev(&mut self) {
         if self.history.is_empty() {
             return;
@@ -346,7 +314,6 @@ impl Editor {
         self.cursor = self.text.len();
     }
 
-    /// `C-n`
     pub fn history_next(&mut self) {
         let Some(i) = self.browsing else { return };
         if i + 1 >= self.history.len() {
@@ -406,7 +373,7 @@ mod tests {
         e.end();
         assert_eq!(show(&e), "first line\nsecond line|");
         e.home();
-        e.left(); // across the newline
+        e.left();
         e.home();
         assert_eq!(show(&e), "|first line\nsecond line");
     }
@@ -447,7 +414,7 @@ mod tests {
         assert_eq!(show(&e), "hello|");
 
         let mut e = ed("one\ntwo", 3);
-        e.kill_to_end(); // already at line end -> join the lines
+        e.kill_to_end();
         assert_eq!(show(&e), "one|two");
     }
 
@@ -476,12 +443,10 @@ mod tests {
 
     #[test]
     fn meta_d_kills_the_word_ahead() {
-        // From the space before a word, readline takes the space with it.
         let mut e = ed("delete this word", 6);
         e.kill_word_forward();
         assert_eq!(show(&e), "delete| word");
 
-        // Sitting on the word itself, only the word goes.
         let mut e = ed("delete this word", 7);
         e.kill_word_forward();
         assert_eq!(show(&e), "delete | word");
@@ -513,7 +478,7 @@ mod tests {
         let mut e = ed("Prüfen köde ✓", 0);
         e.right();
         e.right();
-        e.right(); // P, r, ü
+        e.right();
         assert_eq!(e.cursor, 4);
         e.backspace();
         assert_eq!(e.text(), "Prfen köde ✓");
@@ -537,11 +502,11 @@ mod tests {
         assert_eq!(e.text(), "second");
         e.history_prev();
         assert_eq!(e.text(), "first");
-        e.history_prev(); // clamped at the oldest
+        e.history_prev();
         assert_eq!(e.text(), "first");
         e.history_next();
         assert_eq!(e.text(), "second");
-        e.history_next(); // back to what was being typed
+        e.history_next();
         assert_eq!(e.text(), "draft");
     }
 
@@ -667,7 +632,6 @@ mod tests {
         assert_eq!(e.text(), "old!");
     }
 
-    /// The slot belongs to the draft alone: it is filled once, by the `C-p` that parks it.
     #[test]
     fn an_edit_to_a_recalled_comment_never_takes_the_drafts_slot() {
         let mut e = Editor::default();
@@ -677,7 +641,7 @@ mod tests {
         e.set("my draft");
         e.history_prev();
         assert_eq!(e.text(), "old");
-        e.insert('!'); // browsing off, draft still parked
+        e.insert('!');
         e.history_prev();
         assert_eq!(e.text(), "old", "the edit went into the history");
         e.history_next();
@@ -737,7 +701,6 @@ mod tests {
         assert_eq!(show(&e), "see: one\ntwo\nthree\nfour|.");
         assert_eq!(e.rows().len(), 4);
 
-        // Escape sequences and other controls go; tabs and non-ASCII stay.
         let mut e = Editor::default();
         e.paste("a\u{1b}[31mb\tü\u{7}");
         assert_eq!(show(&e), "a[31mb\tü|");
@@ -816,7 +779,7 @@ mod tests {
 
     #[test]
     fn up_and_down_move_between_rows_and_stop_at_the_edges() {
-        let mut e = ed("first row\nab\nthird row", 21); // "third ro|w"
+        let mut e = ed("first row\nab\nthird row", 21);
         assert!(e.up());
         assert_eq!(
             show(&e),
@@ -833,7 +796,7 @@ mod tests {
         assert!(!e.down(), "moved below the last row");
 
         // Characters, not bytes: two umlauts are two columns, four bytes.
-        let mut e = ed("äöx\nabc", 4); // "äö|x"
+        let mut e = ed("äöx\nabc", 4);
         assert!(e.down());
         assert_eq!(show(&e), "äöx\nab|c");
         assert!(e.up());
