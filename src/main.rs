@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use app::{Abort, App, Mode, Overlay};
+use app::{App, Exit, Mode, Overlay};
 use format::Format;
 
 const USAGE: &str = "usage: marginal [--dump-blocks] [--raw] [--result[=]PATH] \
@@ -699,11 +699,10 @@ fn run_loop(
                 Ok(None) => return End::Failed(io::Error::other("the terminal went away")),
                 Err(e) => return End::Failed(e),
             }
-            if app.abort == Abort::Yes {
-                return End::Aborted;
-            }
-            if app.quit {
-                return End::Quit;
+            match app.exit {
+                Exit::Running { .. } => {}
+                Exit::Quit => return End::Quit,
+                Exit::Abort => return End::Aborted,
             }
         }
     });
@@ -873,9 +872,9 @@ fn handle_key(app: &mut App, k: KeyEvent) {
     // to the unmodified bindings, so `Super-x` removed an annotation exactly as
     // `M-x` did.
     let unbound = !ctrl && !(k.modifiers - KeyModifiers::SHIFT).is_empty();
-    let abort_armed = app.abort == Abort::Armed;
+    let abort_armed = app.exit == Exit::Running { armed: true };
     if abort_armed {
-        app.abort = Abort::No;
+        app.exit = Exit::Running { armed: false };
     }
 
     match &app.mode {
@@ -945,7 +944,7 @@ fn handle_key(app: &mut App, k: KeyEvent) {
         // `Esc` then `C-c`, which crossterm hands over as CONTROL|ALT. Sitting
         // behind the peek arm as well as behind the ALT guard, it was reachable
         // from neither.
-        Mode::Normal if ctrl && code == KeyCode::Char('c') => app.quit = true,
+        Mode::Normal if ctrl && code == KeyCode::Char('c') => app.exit = Exit::Quit,
         // Normal mode binds no ALT chord, and the arms below match on `code`
         // alone — so without this guard `M-x` reached the plain `x` arm and
         // removed an annotation, with no undo and no confirmation, while `M-q`
@@ -990,7 +989,7 @@ fn handle_key(app: &mut App, k: KeyEvent) {
         Mode::Normal => match code {
             KeyCode::PageDown => app.page(1, false),
             KeyCode::PageUp => app.page(-1, false),
-            KeyCode::Char('q') => app.quit = true,
+            KeyCode::Char('q') => app.exit = Exit::Quit,
             KeyCode::Char('Q') => app.request_abort(abort_armed),
             KeyCode::Char('j') | KeyCode::Down => app.move_line(1),
             KeyCode::Char('k') | KeyCode::Up => app.move_line(-1),
@@ -1477,13 +1476,13 @@ mod tests {
         assert_eq!(app.annotations.len(), 1, "M-x removed an annotation");
 
         handle_key(&mut app, key('q', KeyModifiers::ALT));
-        assert!(!app.quit, "M-q quit");
+        assert!(matches!(app.exit, Exit::Running { .. }), "M-q quit");
 
         // The unmodified keys still work, so the guard is not a blanket mute.
         handle_key(&mut app, key('x', KeyModifiers::NONE));
         assert!(app.annotations.is_empty(), "plain x stopped working");
         handle_key(&mut app, key('q', KeyModifiers::NONE));
-        assert!(app.quit, "plain q stopped working");
+        assert_eq!(app.exit, Exit::Quit, "plain q stopped working");
     }
 
     /// `n` is the one-key `no`, `C-n` is a row motion and `M-n` binds
@@ -1529,20 +1528,23 @@ mod tests {
     fn abort_needs_a_second_q_in_a_row_once_something_is_annotated() {
         let mut app = App::open("t.md".into(), DOC, Format::Markdown);
         handle_key(&mut app, key('Q', KeyModifiers::SHIFT));
-        assert!(
-            app.abort == Abort::Yes && app.quit,
-            "nothing to lose, so no question"
-        );
+        assert!(app.exit == Exit::Abort, "nothing to lose, so no question");
 
         let mut app = annotated();
         handle_key(&mut app, key('Q', KeyModifiers::SHIFT));
-        assert!(!app.quit, "the first Q discarded annotations");
+        assert!(
+            matches!(app.exit, Exit::Running { .. }),
+            "the first Q discarded annotations"
+        );
         assert!(app.status.contains("Q again"), "{}", app.status);
         handle_key(&mut app, key('j', KeyModifiers::NONE));
         handle_key(&mut app, key('Q', KeyModifiers::SHIFT));
-        assert!(!app.quit, "a key in between must disarm it");
+        assert!(
+            matches!(app.exit, Exit::Running { .. }),
+            "a key in between must disarm it"
+        );
         handle_key(&mut app, key('Q', KeyModifiers::SHIFT));
-        assert!(app.abort == Abort::Yes && app.quit);
+        assert_eq!(app.exit, Exit::Abort);
     }
 
     /// The autosave has already put a `final: false` snapshot on disk, which a
@@ -1590,11 +1592,19 @@ mod tests {
 
             let mut app = App::open("t.md".into(), DOC, Format::Markdown);
             handle_key(&mut app, key('c', m));
-            assert!(app.quit, "normal mode: C-c with {m:?} did not quit");
+            assert_eq!(
+                app.exit,
+                Exit::Quit,
+                "normal mode: C-c with {m:?} did not quit"
+            );
 
             let mut app = peeking();
             handle_key(&mut app, key('c', m));
-            assert!(app.quit, "peek overlay: C-c with {m:?} did not quit");
+            assert_eq!(
+                app.exit,
+                Exit::Quit,
+                "peek overlay: C-c with {m:?} did not quit"
+            );
 
             // In Input mode C-c is cancel, not quit — the escape hatch out of
             // the comment editor, and equally unreachable if a stray modifier
@@ -1635,12 +1645,12 @@ mod tests {
 
             let mut app = App::open("t.md".into(), DOC, Format::Markdown);
             handle_key(&mut app, key('q', m));
-            assert_eq!(app.quit, bare, "q with {m:?}");
+            assert_eq!(app.exit == Exit::Quit, bare, "q with {m:?}");
 
             let mut app = App::open("t.md".into(), DOC, Format::Markdown);
             handle_key(&mut app, key('c', m));
             if m.contains(KeyModifiers::CONTROL) {
-                assert!(app.quit, "C-c with {m:?} is the exit");
+                assert_eq!(app.exit, Exit::Quit, "C-c with {m:?} is the exit");
             } else {
                 assert_eq!(
                     app.mode == Mode::Input(Target::Selection),
@@ -1722,7 +1732,7 @@ mod tests {
             matches!(app.overlay, Overlay::Peek { .. }),
             "M-q closed the overlay"
         );
-        assert!(!app.quit);
+        assert!(matches!(app.exit, Exit::Running { .. }));
         handle_key(&mut app, key('q', KeyModifiers::NONE));
         assert_eq!(
             app.overlay,
@@ -1745,7 +1755,7 @@ mod tests {
                 matches!(app.overlay, Overlay::Peek { .. }),
                 "C-{c} closed the overlay"
             );
-            assert!(!app.quit, "C-{c} quit");
+            assert!(matches!(app.exit, Exit::Running { .. }), "C-{c} quit");
         }
 
         for (c, code) in [('j', KeyCode::Down), ('k', KeyCode::Up)] {
@@ -2211,7 +2221,7 @@ mod tests {
         );
         assert_eq!(app.editor.text(), "see:\nxx\nq");
         assert_eq!(app.annotations.len(), 1, "the paste removed an annotation");
-        assert!(!app.quit, "the paste quit");
+        assert!(matches!(app.exit, Exit::Running { .. }), "the paste quit");
 
         // Enter is still the only commit, and the comment keeps its rows.
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -2232,7 +2242,10 @@ mod tests {
             1,
             "x from a paste removed an annotation"
         );
-        assert!(!app.quit, "q from a paste quit");
+        assert!(
+            matches!(app.exit, Exit::Running { .. }),
+            "q from a paste quit"
+        );
         assert_eq!(
             app.mode,
             Mode::Normal,
@@ -2244,7 +2257,7 @@ mod tests {
         let mut app = peeking();
         handle_event(&mut app, Event::Paste("q".into()));
         assert!(
-            matches!(app.overlay, Overlay::Peek { .. }) && !app.quit,
+            matches!(app.overlay, Overlay::Peek { .. }) && matches!(app.exit, Exit::Running { .. }),
             "a paste closed the overlay or quit"
         );
     }

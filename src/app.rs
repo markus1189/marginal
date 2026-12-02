@@ -174,15 +174,16 @@ pub struct Outcome {
     pub feedback_markdown: String,
 }
 
-/// `Q`: quit without a verdict, nothing written and nothing printed.
+/// Whether the session goes on, and if not, how it ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Abort {
-    No,
-    /// The first `Q` over committed annotations only asks. Any other key
-    /// disarms it, so the second `Q` has to follow straight on.
-    Armed,
-    /// Set together with `quit`.
-    Yes,
+pub enum Exit {
+    /// `armed`: the first `Q` over committed annotations only asks. Any other
+    /// key disarms it, so the second `Q` has to follow straight on.
+    Running { armed: bool },
+    /// `q` or `C-c`: the human's verdict.
+    Quit,
+    /// `Q`: quit without a verdict, nothing written and nothing printed.
+    Abort,
 }
 
 pub struct App {
@@ -213,8 +214,7 @@ pub struct App {
     /// cancelled draft nobody meant to file.
     last_comment: Option<String>,
     pub status: String,
-    pub quit: bool,
-    pub abort: Abort,
+    pub exit: Exit,
     /// Source rows currently visible. Owned by the renderer, which is the only
     /// thing that knows the terminal size; paging keys read it.
     pub viewport: usize,
@@ -616,8 +616,7 @@ impl App {
             editor: Editor::default(),
             last_comment: None,
             status: String::new(),
-            quit: false,
-            abort: Abort::No,
+            exit: Exit::Running { armed: false },
             viewport: 20,
             overlay: Overlay::None,
             peek_rows: 0,
@@ -1269,10 +1268,9 @@ impl App {
     /// one shift away from `q`, and nothing brings them back.
     pub fn request_abort(&mut self, armed: bool) {
         if armed || self.annotations.is_empty() {
-            self.abort = Abort::Yes;
-            self.quit = true;
+            self.exit = Exit::Abort;
         } else {
-            self.abort = Abort::Armed;
+            self.exit = Exit::Running { armed: true };
             self.status = format!(
                 "Q again: discard {} annotation(s), send nothing",
                 self.annotations.len()
