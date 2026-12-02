@@ -1,25 +1,12 @@
-//! Table alignment: the padding that makes a markdown table's columns line up.
+//! Table alignment by insertion only: pads are spaces (dashes in the delimiter
+//! row) spliced between source bytes, never edits. A row is therefore still the
+//! source line in order, and selection byte ranges survive.
 //!
-//! **Insertion only.** Every pad is spaces — or dashes, in the delimiter row —
-//! added *between* source bytes. Nothing is moved, hidden or rewritten, so a
-//! rendered row is still the source line in order and the byte ranges that
-//! address a selection survive untouched. That is the whole reason this is
-//! padding rather than a reflow: `draw_source` rebases syntax, selection and
-//! cursor marks by clipping them into a row, and clipping is exact only while
-//! the row *is* the line.
+//! An aligned table is wider, so it is left ragged when it does not fit the
+//! pane. An aligned row never wraps, and a wrapped row is never padded.
 //!
-//! Two consequences worth knowing:
-//!
-//! * Aligning a table makes it **wider**. A table whose aligned width does not
-//!   fit the pane is left ragged, because a grid sheared by a line wrap is
-//!   worse to read than a ragged one. So an aligned row never wraps and a
-//!   wrapped row is never padded — the two never have to compose.
-//! * Other aligners (prettier, mdformat, vim-table-mode) edit the file. marginal
-//!   cannot: the file is the thing under review.
-//!
-//! Widths are `wrap::cells_drawn`, not `cells_claimed`: the latter costs U+FF9E
-//! (halfwidth dakuten) at zero where the terminal draws one, so such a cell was
-//! padded short.
+//! Widths use `wrap::cells_drawn`: `cells_claimed` charges U+FF9E (halfwidth
+//! dakuten) zero where the terminal draws one.
 
 use crate::blocks::{Kind, TreeNode};
 use crate::wrap::{cells_drawn, Piece, Row};
@@ -27,15 +14,11 @@ use crate::wrap::{cells_drawn, Piece, Row};
 /// Cells the screen shows that no byte of the file accounts for: `n` of `fill`,
 /// spliced in at byte `at` of the source line.
 ///
-/// `anchor` is the nearest byte of the cell the gap was opened in: its first
-/// byte for the opening gap, its last for the closing one. A pad sits *between*
-/// bytes, so nothing local can tell "a selection starts here, the gap is inside
-/// it" from "a selection ends here, the gap is outside it"; only the code that
-/// opened the gap knows its cell.
-///
-/// Both anchors inside the cell, outside its content, is what lets a selected
-/// cell highlight whole while a selection within a cell (a word, a code span)
-/// does not swell to the column's width.
+/// `anchor` is the cell byte whose style the gap borrows: the first byte of the
+/// cell for the opening gap, the last for the closing one. A pad sits between
+/// bytes, so only the code that opened it knows its cell. Both anchors are the
+/// cell's own bytes, which lets a selected cell highlight whole while a selection
+/// inside it does not swell to the column width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pad {
     at: usize,
@@ -51,10 +34,7 @@ enum Align {
     Center,
 }
 
-/// One cell of one row, as byte offsets into its line: the run of leading
-/// spaces, the trimmed content, the run of trailing spaces. `closed` says
-/// whether a `|` follows it — the last cell of a row that ends without one has
-/// no pipe to line up against, so its trailing run is left alone.
+/// Byte offsets of one cell: leading spaces, trimmed content, trailing spaces.
 #[derive(Debug, Clone, Copy)]
 struct Cell {
     lead: usize,
@@ -66,19 +46,10 @@ struct Cell {
 
 /// The column grid one table settles on.
 ///
-/// Only insertion is available, so gaps can grow and never shrink: `width` is
-/// what each cell must reach, and `lead`/`trail` the gap the column agrees on.
-///
-/// `width` is not the widest content. It has to be reachable *for every row*
-/// given that row's own spacing, or a cell would need negative padding:
-///
-/// * left: every content starts at `lead`, so `lead + max(content + trail)`
-/// * right: every content ends `trail` from the pipe, so the mirror of that
-/// * centre: nothing is pinned, so the widest cell as it stands
-///
-/// Widening the content alone would line the pipes up and leave the text
-/// ragged inside them whenever rows disagree about separator spacing — `|a|`
-/// against `| bb |`. Pinning a gap is what lines up both.
+/// `width` must be reachable for every row given that row's own spacing, or a
+/// cell would need negative padding. Widening only the content leaves text
+/// ragged inside the pipes when rows disagree about separator spacing (`|a|`
+/// against `| bb |`); pinning the gap is what lines both up.
 struct Grid {
     aligns: Vec<Align>,
     lead: Vec<usize>,
@@ -88,30 +59,23 @@ struct Grid {
 
 #[derive(Clone)]
 struct Padding {
-    /// Cells the whole table occupies once padded.
     width: usize,
     pads: Vec<Pad>,
 }
 
 /// Every table in the document, flattened to per-line padding.
 ///
-/// Computed once, in `App::new`: the column widths depend on all of a table's
-/// rows but on nothing about the terminal, so the only thing the pane width
-/// decides is whether to use them.
+/// Computed once: column widths depend on all of a table's rows but not on the
+/// pane, which only decides whether to use them.
 pub struct Tables {
-    /// Indexed by `line - 1`. `None` for every line that is not a table row
-    /// needing padding.
     lines: Vec<Option<Padding>>,
 }
 
 impl Tables {
-    /// A backend with no `table` nodes (the plain one) gets no alignment.
     pub fn new(lines: &[String], tree: &TreeNode) -> Self {
         let mut out = vec![None; lines.len()];
         for Extent { from, to, rows } in extents(tree) {
-            // Measure what the screen draws: the tab and control-character
-            // substitution `App::display_line` makes, applied before any column
-            // is measured.
+            // Measure what the screen draws (`visible`), not the raw line.
             let texts: Vec<String> = (from..=to)
                 .filter_map(|l| lines.get(l - 1))
                 .map(|t| crate::wrap::visible(t))
@@ -133,17 +97,12 @@ impl Tables {
         Self { lines: out }
     }
 
-    /// `None` unless `line` is a table row needing padding and the aligned table
-    /// fits in `width`.
     pub fn pads(&self, line: usize, width: usize) -> Option<&[Pad]> {
         let p = self.lines.get(line.checked_sub(1)?)?.as_ref()?;
         (width > 0 && p.width <= width).then_some(p.pads.as_slice())
     }
 }
 
-/// The `Src` pieces still concatenate to the whole line, in order: `draw_source`
-/// rebases marks against that, and `pretty_rows_concatenate_to_the_source_line`
-/// asserts it.
 pub fn row(len: usize, pads: &[Pad]) -> Row {
     let mut out = Vec::with_capacity(pads.len() * 2 + 1);
     let mut at = 0;
@@ -173,11 +132,8 @@ struct Extent {
 
 /// The tables in the document, one per `table` node of the tree. Never found by
 /// looking for `|---|`: a delimiter row inside a fence is text, and only comrak
-/// knows that.
-///
-/// Not derived from line-contiguous `table-row` units: tables with nothing
-/// between them (adjacent footnote definitions) would merge into one grid, and
-/// a table inside a list item has no row units at all.
+/// knows that. Not derived from line-contiguous `table-row` units either: adjacent
+/// footnote definitions would merge into one grid, and a list-item table has none.
 fn extents(tree: &TreeNode) -> Vec<Extent> {
     fn go(n: &TreeNode, out: &mut Vec<Extent>) {
         for c in &n.children {
@@ -205,9 +161,8 @@ fn extents(tree: &TreeNode) -> Vec<Extent> {
     out
 }
 
-/// Byte offset where the row begins, past container chrome. The delimiter row
-/// has no node, so it skips quote markers and spaces: a list marker or footnote
-/// label opens on the header's line, never on the delimiter's.
+/// Byte offset where the row begins, past container chrome. The delimiter row has
+/// no table-row node, so it falls back to skipping `>` and spaces.
 fn content_start(text: &str, line: usize, rows: &[(usize, usize)]) -> usize {
     rows.iter().find(|(l, _)| *l == line).map_or_else(
         || text.len() - text.trim_start_matches(['>', ' ']).len(),
@@ -218,8 +173,7 @@ fn content_start(text: &str, line: usize, rows: &[(usize, usize)]) -> usize {
 /// Byte offsets of the `|` that separate cells. A backslash escapes the next
 /// byte, GFM's only way to put a pipe in a cell.
 ///
-/// Scanning bytes is safe here: `\` and `|` are ASCII, and no byte of a
-/// multi-byte UTF-8 sequence is ever below `0x80`.
+/// Byte scanning is safe: `\` and `|` are ASCII, never part of a multi-byte sequence.
 fn bars(line: &str) -> Vec<usize> {
     let mut out = Vec::new();
     let mut esc = false;
@@ -301,8 +255,7 @@ fn is_delimiter(text: &str, row: &[Cell]) -> bool {
     !row.is_empty() && row.iter().all(|c| delim_align(&text[c.cs..c.ce]).is_some())
 }
 
-/// `Grid::width` keeps every subtraction non-negative; the `saturating_sub`s are
-/// a backstop, so drift renders a column wrong instead of panicking mid-review.
+/// `saturating_sub` is a backstop: drift should misalign a column, not panic.
 fn pads_for(text: &str, cells_of: &[Cell], delim: bool, g: &Grid) -> Vec<Pad> {
     let mut out = Vec::new();
     let mut push = |at: usize, n: usize, fill: char, anchor: usize| {
@@ -317,18 +270,16 @@ fn pads_for(text: &str, cells_of: &[Cell], delim: bool, g: &Grid) -> Vec<Pad> {
     };
     for (j, c) in cells_of.iter().enumerate().take(g.aligns.len()) {
         let (w, cw) = (g.width[j], cells_drawn(&text[c.cs..c.ce]));
-        // The anchors of the cell's opening and closing gap; see `Pad`.
         let (head, tail) = (c.cs - c.lead, (c.ce + c.trail).saturating_sub(1));
         if delim {
-            // Dashes, not spaces: spaces would break the table's one horizontal
-            // rule and widen the table to fill. A `:` stays on the end it marks.
+            // Dashes, not spaces: a space would break the rule into gaps.
+            // A `:` stays on the end it marks.
             let at = text[c.cs..c.ce].rfind('-').map_or(c.ce, |i| c.cs + i + 1);
             let n = w.saturating_sub(c.lead + cw + c.trail);
             push(at, n, '-', at.saturating_sub(1));
             continue;
         }
-        // Where the content would ideally start, then pulled back inside what
-        // this row's own spacing already commits to: a gap can only grow.
+        // A gap can only grow, so clamp the ideal start to what this row already has.
         let want = match g.aligns[j] {
             Align::Left => g.lead[j],
             Align::Right => w.saturating_sub(cw + g.trail[j]),
@@ -368,8 +319,7 @@ fn align(texts: &[String], starts: &[usize]) -> Option<Vec<Option<Padding>>> {
         width: vec![0; aligns.len()],
         aligns,
     };
-    // Two passes: the pinned gap is a maximum over the column, and the width
-    // every cell must reach depends on it.
+    // Two passes: `width` depends on the column's pinned gaps, known only after all rows.
     for (i, r) in rows.iter().enumerate() {
         for (j, c) in r.iter().enumerate().take(g.aligns.len()) {
             g.lead[j] = g.lead[j].max(c.lead);
@@ -399,8 +349,7 @@ fn align(texts: &[String], starts: &[usize]) -> Option<Vec<Option<Padding>>> {
         return None;
     }
 
-    // One width for the whole table: a row is only aligned if every row is, so
-    // the decision cannot be taken a row at a time.
+    // One width for the whole table, since rows are aligned all together or not at all.
     let width = pads
         .iter()
         .zip(texts)
@@ -457,11 +406,8 @@ mod tests {
         assert!(bars.windows(2).all(|w| w[0] == w[1]), "{out:#?}");
     }
 
-    /// The test above compares bytes, so it only proves ASCII. This one compares
-    /// drawn columns.
     #[test]
     fn a_table_lines_its_pipes_up_in_the_columns_the_terminal_draws() {
-        // Everything else is ASCII, so a moved column is this cell's doing.
         let src = "\
 | id | name | ok |
 |---|---|---|
@@ -494,8 +440,7 @@ mod tests {
         assert_ne!(render(RAGGED, need), RAGGED.lines().collect::<Vec<_>>());
     }
 
-    /// `blocks.rs` must extend a header-only table over its delimiter row. Without
-    /// that the table ends one line early and `align` refuses it.
+    /// Relies on `blocks.rs` extending a header-only table over its delimiter row.
     #[test]
     fn a_header_only_table_is_still_aligned() {
         let src = "| id | description |\n|---|---|\n";
@@ -508,8 +453,6 @@ mod tests {
         );
     }
 
-    /// A blockquote can start on the line after the outer table ends; merged, the
-    /// outer rule would pad the quoted rows.
     #[test]
     fn a_quoted_table_is_not_merged_into_the_one_above_it() {
         let src =
@@ -580,7 +523,6 @@ mod tests {
             let out = render(src, 80);
             let lines: Vec<&str> = src.lines().collect();
             assert_ne!(out, lines, "left unaligned: {src:?}");
-            // The chrome may differ row to row and is never touched.
             let mut pipes = Vec::new();
             for (o, i) in out.iter().zip(&lines) {
                 if !i.contains('|') {
@@ -599,8 +541,6 @@ mod tests {
         }
     }
 
-    /// A row indented up to three spaces (GFM) is still in its table. Split off,
-    /// the pieces lack a delimiter row and neither is aligned.
     #[test]
     fn a_row_indented_within_the_gfm_limit_stays_in_its_table() {
         for n in 0..=3 {
@@ -623,8 +563,6 @@ mod tests {
         }
     }
 
-    /// Four spaces is an indented code block, which ends the table above it.
-    /// Pins comrak's side of the GFM limit.
     #[test]
     fn a_row_indented_past_the_gfm_limit_is_not_in_the_table() {
         let src = "| id | description |\n|---|---|\n    | 1 | short |\n| 22 | longer |\n";
@@ -636,8 +574,6 @@ mod tests {
         assert!((3..=4).all(|l| tables.pads(l, 80).is_none()));
     }
 
-    /// A tab after `>` is the same container as a space, so it must not stop the
-    /// depth count.
     #[test]
     fn quote_markers_are_compared_by_depth_not_by_their_spacing() {
         let one = ">| q | w |\n> |---|---|\n>\t| e | r |\n>  | t | y |\n";
@@ -666,7 +602,6 @@ mod tests {
     #[test]
     fn the_delimiter_row_decides_which_way_a_column_is_padded() {
         let out = render("| a | a | a |\n|---|--:|:-:|\n| xxx | xxx | xxx |\n", 40);
-        // left: content at the left edge; right: at the right; centre: neither.
         assert!(out[0].starts_with("| a   |"), "{}", out[0]);
         assert!(out[0].contains("|   a |"), "{}", out[0]);
         assert!(out[0].contains("|  a  |"), "{}", out[0]);
