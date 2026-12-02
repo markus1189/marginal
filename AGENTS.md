@@ -27,6 +27,10 @@ nix flake check                  # the same suite, without the ✓/✗ wrapper
 cargo test                       # enough for a tight loop; no test needs a tty
 ```
 
+`cargo` comes from the flake's dev shell, not the system. `.envrc` loads it
+(`direnv allow` once); a shell direnv never touched — an agent's, say — needs
+`direnv exec . cargo test`.
+
 The checks are `checks` in `flake.nix`, one derivation each. `./check` adds
 only `cargo deny check advisories`, which needs a network and so cannot live
 in the sandbox.
