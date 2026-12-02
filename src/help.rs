@@ -16,7 +16,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::app::App;
+use crate::app::{App, Overlay};
 use crate::wrap::{cells_claimed, wrap};
 
 /// `(group, [(key, what it does)])`, in the order the overlay shows them. The
@@ -137,12 +137,14 @@ fn fitting(choices: &[String], width: usize) -> String {
         .unwrap_or_default()
 }
 
-/// Draw the overlay centred on `area`, clamping `app.help`'s scroll to what
+/// Draw the overlay centred on `area`, clamping the help overlay's scroll to what
 /// the rows at this size allow. The scroll is clamped here and not in `App`
 /// because only the renderer knows how many rows there are — the same reason
 /// `peek_rows` is published by the peek overlay.
 pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
-    let Some(scroll) = app.help else { return };
+    let Overlay::Help { scroll } = app.overlay else {
+        return;
+    };
     let w = area.width.saturating_sub(4).clamp(area.width.min(20), 76);
     let inner_w = usize::from(w.saturating_sub(2));
     let all = rows(inner_w);
@@ -157,7 +159,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
 
     let inner_h = usize::from(h.saturating_sub(2));
     let top = scroll.min(all.len().saturating_sub(inner_h));
-    app.help = Some(top);
+    app.overlay = Overlay::Help { scroll: top };
     let end = (top + inner_h).min(all.len());
     let shown: Vec<Line> = all[top..end].to_vec();
 
@@ -305,10 +307,12 @@ mod tests {
 
         // Clamped, so one `k` moves the view at once rather than paying back
         // the 200 presses past the end first.
-        let before = app.help;
+        let Overlay::Help { scroll: before } = app.overlay else {
+            panic!("help is closed");
+        };
         app.scroll_help(-1);
         render(&mut app, 80, 24);
-        assert_eq!(app.help, before.map(|t| t - 1));
+        assert_eq!(app.overlay, Overlay::Help { scroll: before - 1 });
     }
 
     /// 40x12: too narrow for two columns, so each key heads its own rows; the
@@ -342,7 +346,7 @@ mod tests {
     fn closing_it_leaves_the_source_view() {
         let mut app = open();
         app.toggle_help();
-        assert_eq!(app.help, None);
+        assert_eq!(app.overlay, Overlay::None);
         let screen = render(&mut app, 80, 24);
         assert!(!screen.contains(" keys"), "{screen}");
     }

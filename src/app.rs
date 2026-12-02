@@ -23,6 +23,24 @@ use crate::highlight::LineMarks;
 use crate::table::{self, Tables};
 use crate::wrap::{self, Row};
 
+/// At most one overlay is up at a time: each one's key arm in `main.rs`
+/// swallows the key that would open the other. Each scroll offset lives in its
+/// variant because an offset for a closed overlay means nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overlay {
+    None,
+    /// The selection, wrapped, over the source view. Read-only — it exists to
+    /// answer "what did I actually select", not to edit. `scroll` is a
+    /// wrapped-row offset.
+    Peek {
+        scroll: usize,
+    },
+    /// The `?` key overlay. `scroll` is in rows, which the renderer clamps.
+    Help {
+        scroll: usize,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
     Normal,
@@ -200,15 +218,8 @@ pub struct App {
     /// Source rows currently visible. Owned by the renderer, which is the only
     /// thing that knows the terminal size; paging keys read it.
     pub viewport: usize,
-    /// Peek overlay: the selection, wrapped, over the source view. Read-only —
-    /// it exists to answer "what did I actually select", not to edit.
-    pub peek: bool,
-    /// Wrapped-row offset inside the peek overlay.
-    pub peek_scroll: usize,
-    /// The `?` overlay: `None` when closed, otherwise its scroll offset in
-    /// rows, which the renderer clamps. One field rather than a bool and an
-    /// offset, because an offset for a closed overlay means nothing.
-    pub help: Option<usize>,
+    /// Which overlay covers the source view, if any, and its scroll.
+    pub overlay: Overlay,
     /// Rows the peeked text wraps to at the current width. Published by the
     /// renderer for the same reason `viewport` is: only it knows the geometry.
     pub peek_rows: usize,
@@ -608,9 +619,7 @@ impl App {
             quit: false,
             abort: Abort::No,
             viewport: 20,
-            peek: false,
-            peek_scroll: 0,
-            help: None,
+            overlay: Overlay::None,
             peek_rows: 0,
             pretty: true,
             body_width: 0,
@@ -1146,34 +1155,36 @@ impl App {
     // ---- peek -----------------------------------------------------------
 
     pub fn toggle_peek(&mut self) {
-        self.peek = !self.peek;
-        self.peek_scroll = 0;
-        if self.peek && self.selection().is_none() {
-            self.peek = false;
+        if matches!(self.overlay, Overlay::Peek { .. }) {
+            self.overlay = Overlay::None;
+        } else if self.selection().is_none() {
             self.status = "nothing to peek at".into();
+        } else {
+            self.overlay = Overlay::Peek { scroll: 0 };
         }
     }
 
     pub fn scroll_peek(&mut self, delta: isize) {
-        self.peek_scroll = self
-            .peek_scroll
-            .saturating_add_signed(delta)
-            .min(self.peek_rows.saturating_sub(1));
+        if let Overlay::Peek { scroll } = &mut self.overlay {
+            *scroll = scroll
+                .saturating_add_signed(delta)
+                .min(self.peek_rows.saturating_sub(1));
+        }
     }
 
     /// `?`: open the key overlay at its top, or close it.
     pub const fn toggle_help(&mut self) {
-        self.help = match self.help {
-            Some(_) => None,
-            None => Some(0),
+        self.overlay = match self.overlay {
+            Overlay::Help { .. } => Overlay::None,
+            _ => Overlay::Help { scroll: 0 },
         };
     }
 
     /// Scroll the key overlay. Unclamped at the bottom here: `help::draw`
     /// knows how many rows there are and pulls it back every frame.
     pub const fn scroll_help(&mut self, delta: isize) {
-        if let Some(top) = self.help {
-            self.help = Some(top.saturating_add_signed(delta));
+        if let Overlay::Help { scroll } = &mut self.overlay {
+            *scroll = scroll.saturating_add_signed(delta);
         }
     }
 
@@ -1808,14 +1819,14 @@ Use `parse_document` and the [comrak docs](https://docs.rs) here.
         a.cursor = Pos::new(6, 6);
         a.contract();
         a.toggle_peek();
-        assert!(a.peek);
+        assert!(matches!(a.overlay, Overlay::Peek { .. }));
         assert_eq!(a.peek_text(), "`parse_document`");
         a.toggle_peek();
-        assert!(!a.peek);
+        assert_eq!(a.overlay, Overlay::None);
 
         let mut empty = App::open("empty.md".into(), "", Format::Markdown);
         empty.toggle_peek();
-        assert!(!empty.peek);
+        assert_eq!(empty.overlay, Overlay::None);
         assert_eq!(empty.status, "nothing to peek at");
     }
 

@@ -15,7 +15,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use unicode_segmentation::UnicodeSegmentation as _;
 
-use crate::app::{Anchor, App, Mode};
+use crate::app::{Anchor, App, Mode, Overlay};
 use crate::wrap::{cells_claimed, cells_drawn, row_end, row_start, wrap, Piece, Row};
 
 pub fn draw(f: &mut Frame, app: &mut App, scroll: &mut Anchor) {
@@ -48,7 +48,7 @@ pub fn draw(f: &mut Frame, app: &mut App, scroll: &mut Anchor) {
         draw_annotations(f, chunks[2], app);
     }
     draw_footer(f, chunks[3], app);
-    if app.peek {
+    if let Overlay::Peek { .. } = app.overlay {
         draw_peek(f, chunks[0], app);
     }
     let area = f.area();
@@ -494,7 +494,7 @@ fn draw_source(f: &mut Frame, area: Rect, app: &mut App, scroll: &mut Anchor) {
     // Not while the peek overlay is up. The overlay is inset, so the markers
     // land beside it in the sliver of source still showing — a `›` with no line
     // attached to it, which is the exact ambiguity the marker exists to remove.
-    if body_w > 0 && !app.peek {
+    if body_w > 0 && !matches!(app.overlay, Overlay::Peek { .. }) {
         let x = body_area.right() - 1;
         for (idx, style) in overflow {
             let Ok(dy) = u16::try_from(idx) else { continue };
@@ -1066,7 +1066,10 @@ fn draw_peek(f: &mut Frame, area: Rect, app: &mut App) {
 
     let rows = wrap(&text, usize::from(inner.width));
     app.peek_rows = rows.len();
-    let top = app.peek_scroll.min(rows.len().saturating_sub(1));
+    let Overlay::Peek { scroll } = app.overlay else {
+        return;
+    };
+    let top = scroll.min(rows.len().saturating_sub(1));
     let height = usize::from(inner.height);
     let shown: Vec<Line> = rows
         .iter()
@@ -1306,7 +1309,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     let width = usize::from(area.width);
     let table: &[&str] = if matches!(app.mode, Mode::Input(_)) {
         &INPUT_KEYS
-    } else if app.peek {
+    } else if matches!(app.overlay, Overlay::Peek { .. }) {
         &PEEK_KEYS
     } else {
         &KEYS
@@ -1923,7 +1926,11 @@ mod tests {
         }
         sweep("KEYS", |_| {}, &KEYS);
         sweep("INPUT_KEYS", App::begin_comment, &INPUT_KEYS);
-        sweep("PEEK_KEYS", |a| a.peek = true, &PEEK_KEYS);
+        sweep(
+            "PEEK_KEYS",
+            |a| a.overlay = Overlay::Peek { scroll: 0 },
+            &PEEK_KEYS,
+        );
 
         // The widths that motivated the reserve: `x remove` has no undo and no
         // prompt, and the field used to be missing at both of the commonest
@@ -3368,18 +3375,23 @@ mod tests {
         for _ in 0..50 {
             app.scroll_peek(1);
         }
-        assert_eq!(app.peek_scroll, app.peek_rows - 1);
+        assert_eq!(
+            app.overlay,
+            Overlay::Peek {
+                scroll: app.peek_rows - 1
+            }
+        );
         for _ in 0..50 {
             app.scroll_peek(-1);
         }
-        assert_eq!(app.peek_scroll, 0);
+        assert_eq!(app.overlay, Overlay::Peek { scroll: 0 });
     }
 
     #[test]
     fn peek_needs_something_to_peek_at() {
         let mut app = App::open("empty.md".into(), "", Format::Markdown);
         app.toggle_peek();
-        assert!(!app.peek);
+        assert_eq!(app.overlay, Overlay::None);
         render(&mut app, 60, 12);
     }
 

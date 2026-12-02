@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use app::{Abort, App, Mode};
+use app::{Abort, App, Mode, Overlay};
 use format::Format;
 
 const USAGE: &str = "usage: marginal [--dump-blocks] [--raw] [--result[=]PATH] \
@@ -959,7 +959,7 @@ fn handle_key(app: &mut App, k: KeyEvent) {
         // here is the unmodified key and says so: the overlay used to close on
         // `C-q` and `C-z` and scroll on `C-j`/`C-k`, which is the same "a chord
         // we do not bind reached its unmodified action" bug as `M-x`.
-        Mode::Normal if app.peek => match code {
+        Mode::Normal if matches!(app.overlay, Overlay::Peek { .. }) => match code {
             KeyCode::Char('z' | 'q') | KeyCode::Esc if !ctrl => app.toggle_peek(),
             KeyCode::Char('j') | KeyCode::Down if !ctrl => app.scroll_peek(1),
             KeyCode::Char('k') | KeyCode::Up if !ctrl => app.scroll_peek(-1),
@@ -968,7 +968,7 @@ fn handle_key(app: &mut App, k: KeyEvent) {
         // The `?` overlay, like peek, swallows everything but its own keys: it
         // covers the screen, so a key acting on what is underneath would act
         // on something the reader cannot see.
-        Mode::Normal if app.help.is_some() => match code {
+        Mode::Normal if matches!(app.overlay, Overlay::Help { .. }) => match code {
             KeyCode::Char('?' | 'q') | KeyCode::Esc if !ctrl => app.toggle_help(),
             KeyCode::Char('j') | KeyCode::Down if !ctrl => app.scroll_help(1),
             KeyCode::Char('k') | KeyCode::Up if !ctrl => app.scroll_help(-1),
@@ -1568,7 +1568,7 @@ mod tests {
     fn peeking() -> App {
         let mut app = App::open("t.md".into(), DOC, Format::Markdown);
         handle_key(&mut app, key('z', KeyModifiers::NONE));
-        assert!(app.peek, "setup failed");
+        assert!(matches!(app.overlay, Overlay::Peek { .. }), "setup failed");
         app.peek_rows = 10;
         app
     }
@@ -1716,12 +1716,19 @@ mod tests {
     fn the_peek_overlay_binds_no_alt_chord() {
         let mut app = App::open("t.md".into(), DOC, Format::Markdown);
         handle_key(&mut app, key('z', KeyModifiers::NONE));
-        assert!(app.peek, "setup failed");
+        assert!(matches!(app.overlay, Overlay::Peek { .. }), "setup failed");
         handle_key(&mut app, key('q', KeyModifiers::ALT));
-        assert!(app.peek, "M-q closed the overlay");
+        assert!(
+            matches!(app.overlay, Overlay::Peek { .. }),
+            "M-q closed the overlay"
+        );
         assert!(!app.quit);
         handle_key(&mut app, key('q', KeyModifiers::NONE));
-        assert!(!app.peek, "plain q stopped closing the overlay");
+        assert_eq!(
+            app.overlay,
+            Overlay::None,
+            "plain q stopped closing the overlay"
+        );
     }
 
     /// …and the same was true of its CONTROL chords, which the ALT-only guard
@@ -1734,31 +1741,58 @@ mod tests {
         for c in ['q', 'z'] {
             let mut app = peeking();
             handle_key(&mut app, key(c, KeyModifiers::CONTROL));
-            assert!(app.peek, "C-{c} closed the overlay");
+            assert!(
+                matches!(app.overlay, Overlay::Peek { .. }),
+                "C-{c} closed the overlay"
+            );
             assert!(!app.quit, "C-{c} quit");
         }
 
         for (c, code) in [('j', KeyCode::Down), ('k', KeyCode::Up)] {
             let mut app = peeking();
-            app.peek_scroll = 3;
+            app.overlay = Overlay::Peek { scroll: 3 };
             handle_key(&mut app, key(c, KeyModifiers::CONTROL));
-            assert_eq!(app.peek_scroll, 3, "C-{c} scrolled the overlay");
+            assert_eq!(
+                app.overlay,
+                Overlay::Peek { scroll: 3 },
+                "C-{c} scrolled the overlay"
+            );
             handle_key(&mut app, KeyEvent::new(code, KeyModifiers::CONTROL));
-            assert_eq!(app.peek_scroll, 3, "C-{code:?} scrolled the overlay");
+            assert_eq!(
+                app.overlay,
+                Overlay::Peek { scroll: 3 },
+                "C-{code:?} scrolled the overlay"
+            );
         }
 
         // The overlay still scrolls and still closes on the unmodified keys.
         let mut app = peeking();
         handle_key(&mut app, key('j', KeyModifiers::NONE));
-        assert_eq!(app.peek_scroll, 1, "plain j stopped scrolling");
+        assert_eq!(
+            app.overlay,
+            Overlay::Peek { scroll: 1 },
+            "plain j stopped scrolling"
+        );
         handle_key(&mut app, key('k', KeyModifiers::NONE));
-        assert_eq!(app.peek_scroll, 0, "plain k stopped scrolling");
+        assert_eq!(
+            app.overlay,
+            Overlay::Peek { scroll: 0 },
+            "plain k stopped scrolling"
+        );
         handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(!app.peek, "Esc stopped closing the overlay");
+        assert_eq!(
+            app.overlay,
+            Overlay::None,
+            "Esc stopped closing the overlay"
+        );
 
         let mut app = peeking();
         handle_key(&mut app, key('z', KeyModifiers::NONE));
-        assert!(!app.peek, "plain z stopped closing the overlay");
+        assert_eq!(
+            app.overlay,
+            Overlay::None,
+            "plain z stopped closing the overlay"
+        );
     }
 
     const INPUT_TEXT: &str = "alpha beta gamma";
@@ -2209,7 +2243,10 @@ mod tests {
 
         let mut app = peeking();
         handle_event(&mut app, Event::Paste("q".into()));
-        assert!(app.peek && !app.quit, "a paste closed the overlay or quit");
+        assert!(
+            matches!(app.overlay, Overlay::Peek { .. }) && !app.quit,
+            "a paste closed the overlay or quit"
+        );
     }
 
     /// The other half of "a bad `--result` must not cost the session", and the
