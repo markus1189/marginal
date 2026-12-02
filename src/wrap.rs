@@ -1,34 +1,13 @@
-//! Line wrapping.
+//! Line wrapping. `wrap_line` reports byte ranges, never strings: the source view
+//! rebases marks onto each row, which is only correct if a row is a byte window
+//! of the line. Do not swap in `Paragraph::wrap`: callers need the exact row
+//! count, and `trim: true` eats the indentation.
 //!
-//! `wrap_line` reports **byte ranges**, not strings. The peek overlay wants
-//! text; the source view rebases byte-range syntax and selection marks onto
-//! each row. That rebasing is only correct if a row is a byte window of the
-//! line, so ranges are the shared truth and strings derive from them.
-//!
-//! Hand-rolled rather than `Paragraph::wrap`: callers need the exact row count
-//! to clamp a scroll, and ratatui offers no stable way to ask. `Wrap { trim:
-//! true }` also eats the indentation that keeps nested markdown readable.
-//!
-//! # Two measures of width
-//!
-//! ratatui measures a string two ways that disagree, and every width in this
-//! crate is one of them:
-//!
-//! - [`cells_claimed`] is `Span::width()`, plain `unicode-width`, which
-//!   `Line::width()` sums.
-//! - [`cells_drawn`] is `str::cell_width`: `unicode-width` plus one column per
-//!   halfwidth katakana dakuten or handakuten (`U+FF9E`/`U+FF9F`), which
-//!   terminals draw as a column of their own. `LineTruncator` and `WordWrapper`
-//!   advance by it, so it decides **what reaches the screen**.
-//!
-//! `ｶﾞ` (`U+FF76 U+FF9E`) is the whole disagreement: one cluster, 1 claimed,
-//! 2 drawn.
-//!
-//! Fit a fixed pane or column with [`cells_drawn`]: ratatui cuts by it, and any
-//! other measure over-fills with the overflow silently dropped. Size a title
-//! from its own text with [`cells_claimed`], as `Line::width()` does; a stricter
-//! budget buys nothing there. `shorten_path` relies on this: do not tidy it to
-//! `cells_drawn`.
+//! Every width here is one of two measures that disagree. `cells_claimed` is
+//! `Span::width()`; `cells_drawn` is what the terminal draws, which adds a column
+//! for each halfwidth dakuten (`ｶﾞ` is 1 claimed, 2 drawn). Fit a pane with
+//! `cells_drawn`, the measure ratatui cuts by. Size a title with `cells_claimed`:
+//! `shorten_path` relies on that, so do not tidy it to `cells_drawn`.
 
 use ratatui::buffer::CellWidth as _;
 use ratatui::text::Span;
@@ -39,22 +18,18 @@ pub fn cells_claimed(s: &str) -> usize {
 }
 
 pub fn cells_drawn(s: &str) -> usize {
-    // Answering 1 here is what `cell_width`'s one-byte fast path says, minus its
-    // `debug_assert!` against ASCII controls: callers measure text that has not
-    // been through `placeholder`, and a stray `\x0c` reaches this line intact.
+    // Fast path past `cell_width`'s debug_assert on ASCII controls: callers measure
+    // unsanitised text, so a stray `\x0c` reaches here.
     if s.len() == 1 {
         return 1;
     }
     usize::from(s.cell_width())
 }
 
-/// ratatui drops a grapheme containing a control character, but every measure
-/// here charges it a cell, so the columns after it drift on screen. Bidi
-/// overrides are worse: the terminal reorders the row (the "Trojan Source" trick).
-///
-/// Every replacement is the same byte length and one cell wide, so a byte
-/// offset into the display text is one into the source and JSON columns stay
-/// exact. `\n` is left alone: the peek overlay splits on it afterwards.
+/// ratatui drops control-character graphemes, but every measure here charges them
+/// a cell, and bidi overrides reorder the row. A replacement must keep the byte
+/// length and take one cell, or JSON columns drift. `\n` stays: the peek overlay
+/// splits on it.
 pub const fn placeholder(c: char) -> Option<char> {
     match c {
         '\t' => Some(' '),
@@ -74,20 +49,15 @@ pub fn visible(s: &str) -> String {
 
 #[cfg(test)]
 thread_local! {
-    /// Bytes `wrap_line` was handed on this thread, so a test can bound
-    /// re-wrapping without timing. Per thread: parallel tests must not share it.
     pub static WRAPPED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Pretty mode aligns tables by inserting padding, which no source byte
-/// accounts for, so a row is a sequence. The `Src` pieces of a row still
-/// concatenate to an in-order window of the line, dropping nothing: `draw_source`
-/// clips marks into it and `cursor_row` scans starts.
+/// The `Src` pieces of a row concatenate to an in-order window of the line,
+/// dropping nothing: `draw_source` and `cursor_row` rely on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Piece {
     Src(usize, usize),
-    /// `n` cells of `fill`. No byte of its own, so no style: `anchor` names the
-    /// byte whose style it borrows.
+    /// No byte of its own: `anchor` names the byte whose style it borrows.
     Pad {
         n: usize,
         fill: char,
@@ -116,15 +86,13 @@ pub fn row_end(row: &Row) -> usize {
         .unwrap_or(0)
 }
 
-/// Word-wrap to `width` cells. Continuation rows hang under their line's text.
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
     if width == 0 {
         return Vec::new();
     }
     let mut out = Vec::new();
     for line in text.split('\n') {
-        // Capped at half the pane: a deeper hang costs more than alignment buys,
-        // and this keeps `width - indent >= 1`.
+        // Capped at half the pane so that `width - indent >= 1`.
         let indent = hang_indent(line).min(width / 2);
         let pad = " ".repeat(indent);
         for (i, (s, e)) in wrap_line(line, width, width - indent)
@@ -198,10 +166,8 @@ fn units(line: &str) -> Vec<(usize, usize, usize)> {
     out
 }
 
-/// Charged per grapheme cluster, the unit `LineTruncator` advances by. Summing
-/// per `char` is wrong for a sequence whose width belongs to the whole:
-/// `"✔\u{FE0F}"` is two cells drawn but one per char, so a row of them packs to
-/// twice the pane and the tail is dropped.
+/// Per grapheme cluster, not per `char`: `✔\u{FE0F}` draws two cells but counts
+/// one per char, so a row of them would pack to twice the pane.
 fn prefix_cells(s: &str, limit: usize) -> usize {
     let (mut n, mut w) = (0usize, 0usize);
     for g in s.graphemes(true) {
@@ -215,13 +181,7 @@ fn prefix_cells(s: &str, limit: usize) -> usize {
     n
 }
 
-/// Byte offsets in `word` where a break is acceptable without a space: after a
-/// URL or path separator, and between adjacent wide clusters, CJK's only break.
-///
-/// Walked by grapheme cluster, so no break lands inside one. "Wide" is
-/// [`cells_drawn`], the measure the packing loop acts on. Halfwidth katakana is
-/// not wide under either measure, so a dakuten run falls to the hard cut, which
-/// must charge the right cells.
+/// Offsets are grapheme boundaries: a break inside a cluster splits an emoji sequence.
 fn break_points(word: &str) -> Vec<usize> {
     let mut out = Vec::new();
     let mut prev_wide = false;
@@ -246,9 +206,7 @@ fn break_points(word: &str) -> Vec<usize> {
     out
 }
 
-/// Greedy-pack `line` into rows of at most `first` cells for row 0 and `rest`
-/// for the others, as byte ranges into `line`. Trailing spaces sit outside every
-/// range, so they overhang the edge rather than taking a row.
+/// Trailing spaces stay outside every range, so they overhang rather than take a row.
 pub fn wrap_line(line: &str, first: usize, rest: usize) -> Vec<(usize, usize)> {
     #[cfg(test)]
     WRAPPED_BYTES.with(|n| n.set(n.get() + line.len()));
@@ -271,11 +229,9 @@ pub fn wrap_line(line: &str, first: usize, rest: usize) -> Vec<(usize, usize)> {
                 cur_end = $at;
                 w = 0;
             } else {
-                // Nothing placed yet, so `start..$at` is this line's indentation.
-                // It is worth no row of its own but must stay covered: the source
-                // view clips marks into row windows, and a byte in no row is a mark
-                // or cursor that cannot be found. Indentation too wide for the pane
-                // spills into rows first; the rest rides on the content.
+                // Nothing placed yet, so `start..$at` is this line's indentation. It
+                // needs no row of its own, but a byte in no row is a mark the source
+                // view cannot find.
                 let mut p = start;
                 while cells_drawn(&line[p..$at]) >= limit {
                     let n = prefix_cells(&line[p..$at], limit);
@@ -309,8 +265,7 @@ pub fn wrap_line(line: &str, first: usize, rest: usize) -> Vec<(usize, usize)> {
                 if w > 0 && w + sw > limit {
                     brk!(prev);
                 }
-                // `w + sw`, not `sw`: a no-op `brk!` leaves the kept indentation in
-                // `w`, and testing `sw` alone packs `indent + sw` cells into `limit`.
+                // `w + sw`, not `sw`: a no-op `brk!` leaves the indentation in `w`.
                 if w + sw > limit {
                     let mut j = prev;
                     for g in line[prev..bp].graphemes(true) {
@@ -390,8 +345,6 @@ mod tests {
     #[test]
     fn a_wrapped_row_fits_the_pane_in_the_cells_the_terminal_draws() {
         let line = "ｶﾞ".repeat(200);
-        // 200 two-drawn-cell clusters are 12 rows of 34, not the 6 a claimed-width
-        // measure gives.
         assert_eq!(
             wrap_line(&line, 34, 34).len(),
             12,
@@ -525,8 +478,7 @@ mod tests {
 
         let line = "        https://example.com/some/long/path";
         // Widths 9 to 13: the carried indentation plus `https:` fits each segment
-        // alone but not summed, so only the sum check catches it. Below 9 the
-        // indentation spills instead of being carried.
+        // alone but not summed, so only the sum check catches it.
         for width in [9usize, 10, 11, 12, 13, 20, 34, 42, 48] {
             fits(line, width, width);
         }
