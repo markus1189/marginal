@@ -8,30 +8,37 @@
 //! Marks are emitted parent-before-child, and the renderer lets later marks
 //! win, so a `strong` run inside a blockquote overrides the quote's styling.
 
-use crate::blocks::TreeNode;
+use crate::blocks::{Kind, TreeNode};
 
 /// `(start_byte, end_byte, tag)` ranges for one line.
 pub type LineMarks = Vec<(usize, usize, &'static str)>;
 
-fn tag_of(kind: &str) -> Option<&'static str> {
+const fn tag_of(kind: Kind) -> Option<&'static str> {
     Some(match kind {
-        "heading" => "heading",
-        "code" => "code",
-        "code-span" => "code-span",
-        "link" => "link",
-        "image" => "image",
-        "strong" => "strong",
-        "emph" => "emph",
-        "strike" => "strike",
-        "html" | "html-inline" => "html",
-        "hr" => "hr",
-        "front-matter" => "front-matter",
-        "blockquote" => "quote",
-        "table-row" => "table",
-        "table-cell" => "cell",
+        Kind::Heading { .. } => "heading",
+        Kind::Code => "code",
+        Kind::CodeSpan => "code-span",
+        Kind::Link => "link",
+        Kind::Image => "image",
+        Kind::Strong => "strong",
+        Kind::Emph => "emph",
+        Kind::Strike => "strike",
+        Kind::Html | Kind::HtmlInline => "html",
+        Kind::Hr => "hr",
+        Kind::FrontMatter => "front-matter",
+        Kind::BlockQuote => "quote",
+        Kind::TableRow => "table",
+        Kind::TableCell => "cell",
         // Paragraphs, lists, items and text runs carry no styling of their own;
         // tagging them would flatten everything nested inside.
-        _ => return None,
+        Kind::Document
+        | Kind::Section { .. }
+        | Kind::Paragraph
+        | Kind::Table
+        | Kind::Footnote
+        | Kind::ListItem { .. }
+        | Kind::List
+        | Kind::Text => return None,
     })
 }
 
@@ -284,7 +291,7 @@ fn walk(node: &TreeNode, lines: &[&str], out: &mut Vec<LineMarks>) {
             // `####### seven` (too many hashes to be ATX at all) lost eight
             // bytes. comrak already knows which of the two it parsed; the `#`
             // run alone cannot tell them apart.
-            "heading" if !child.setext => {
+            Kind::Heading { setext: false, .. } => {
                 // From the heading's own start, not from byte 0. A heading is
                 // not always flush left — up to three leading spaces are still
                 // one, and headings inside blockquotes and list items are
@@ -297,8 +304,8 @@ fn walk(node: &TreeNode, lines: &[&str], out: &mut Vec<LineMarks>) {
                 let n = l.get(from..).map_or(0, heading_marker_len);
                 add(out, span.start.line, from, from + n, "heading-marker");
             }
-            "code" => diff_marks(child, lines, out),
-            "list-item" => {
+            Kind::Code => diff_marks(child, lines, out),
+            Kind::ListItem { .. } => {
                 // The marker ends where the item's content begins, and comrak
                 // already reports that: the first child's start column is placed
                 // after the bullet, its padding *and* the task checkbox, because

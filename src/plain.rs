@@ -35,7 +35,7 @@
 //!   inside a `\verb|x?|` or a `.. code-block::` is a stop that a
 //!   format-specific backend would have suppressed.
 
-use crate::blocks::{source_lines, Block, Pos, Span, TreeNode};
+use crate::blocks::{source_lines, Block, Kind, Pos, Span, TreeNode};
 use crate::highlight::LineMarks;
 
 /// The last column of `line`, as a `Span` end is measured: 1-based, inclusive,
@@ -86,9 +86,8 @@ pub fn parse(src: &str) -> Vec<Block> {
         .enumerate()
         .map(|(id, run)| Block {
             id,
-            kind: "paragraph",
+            kind: Kind::Paragraph,
             span: span_of(&lines, run),
-            level: 0,
         })
         .collect()
 }
@@ -98,26 +97,20 @@ pub fn parse_tree(src: &str) -> TreeNode {
     let lines = source_lines(src);
     let total = lines.len().max(1);
     TreeNode {
-        kind: "document",
+        kind: Kind::Document,
         span: Span {
             start: Pos::new(1, 1),
             end: Pos::new(total, end_col(&lines, total)),
         },
-        setext: false,
-        level: 0,
         children: runs(&lines)
             .into_iter()
             .map(|run| TreeNode {
-                kind: "paragraph",
+                kind: Kind::Paragraph,
                 span: span_of(&lines, run),
-                setext: false,
-                level: 0,
                 children: (run.0..=run.1)
                     .map(|l| TreeNode {
-                        kind: "text",
+                        kind: Kind::Text,
                         span: span_of(&lines, (l, l)),
-                        setext: false,
-                        level: 0,
                         children: Vec::new(),
                     })
                     .collect(),
@@ -154,7 +147,7 @@ across two source lines.
     fn flat(src: &str) -> Vec<(&'static str, usize, usize)> {
         parse(src)
             .into_iter()
-            .map(|b| (b.kind, b.start(), b.end()))
+            .map(|b| (b.kind.label(), b.start(), b.end()))
             .collect()
     }
 
@@ -230,7 +223,7 @@ across two source lines.
             assert!(parse(src).is_empty(), "{src:?}");
             assert_eq!(block_at(&parse(src), 1), None, "{src:?}");
             let t = parse_tree(src);
-            assert_eq!(t.kind, "document");
+            assert_eq!(t.kind.label(), "document");
             assert!(t.children.is_empty(), "{src:?}");
             assert_eq!(t.span.start, Pos::new(1, 1), "{src:?}");
         }

@@ -150,11 +150,11 @@ mod tests {
         let md = Format::Markdown.parse(src);
         let plain = Format::Plain.parse(src);
         assert_eq!(
-            md.iter().map(|b| b.kind).collect::<Vec<_>>(),
+            md.iter().map(|b| b.kind.label()).collect::<Vec<_>>(),
             ["heading", "list-item", "list-item"]
         );
         assert_eq!(
-            plain.iter().map(|b| b.kind).collect::<Vec<_>>(),
+            plain.iter().map(|b| b.kind.label()).collect::<Vec<_>>(),
             ["paragraph"]
         );
         assert_ne!(

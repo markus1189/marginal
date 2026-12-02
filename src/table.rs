@@ -32,7 +32,7 @@
 //! same measure for the same reason: `Tables::pads` compares it against the body
 //! pane.
 
-use crate::blocks::TreeNode;
+use crate::blocks::{Kind, TreeNode};
 use crate::wrap::{cells_drawn, Piece, Row};
 
 /// Cells the screen shows that no byte of the file accounts for: `n` of `fill`,
@@ -210,14 +210,14 @@ struct Extent {
 fn extents(tree: &TreeNode) -> Vec<Extent> {
     fn go(n: &TreeNode, out: &mut Vec<Extent>) {
         for c in &n.children {
-            if c.kind == "table" {
+            if c.kind == Kind::Table {
                 out.push(Extent {
                     from: c.span.start.line,
                     to: c.span.end.line,
                     rows: c
                         .children
                         .iter()
-                        .filter(|r| r.kind == "table-row")
+                        .filter(|r| r.kind == Kind::TableRow)
                         .map(|r| (r.span.start.line, r.span.start.col))
                         .collect(),
                 });
@@ -739,7 +739,7 @@ mod tests {
         let src = "| id | description |\n|---|---|\n    | 1 | short |\n| 22 | longer |\n";
         let lines: Vec<String> = src.lines().map(ToString::to_string).collect();
         let bs = blocks::parse(src);
-        assert!(bs.iter().all(|b| b.kind != "table-row" || b.end() <= 2));
+        assert!(bs.iter().all(|b| b.kind != Kind::TableRow || b.end() <= 2));
         assert_eq!(ext(src), [(1, 2)]);
         let tables = Tables::new(&lines, &blocks::parse_tree(src));
         assert!((3..=4).all(|l| tables.pads(l, 80).is_none()));

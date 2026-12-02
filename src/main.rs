@@ -25,6 +25,7 @@ use std::time::Duration;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use app::{App, Exit, Mode, Overlay};
+use blocks::Kind;
 use format::Format;
 
 const USAGE: &str = "usage: marginal [--dump-blocks] [--raw] [--result[=]PATH] \
@@ -450,17 +451,17 @@ fn main() -> ExitCode {
         let stdout = io::stdout();
         let mut out = stdout.lock();
         for b in format.parse(&src) {
-            let level = if b.level > 0 {
-                format!("  level={}", b.level)
-            } else {
-                String::new()
+            let level = match b.kind {
+                Kind::Heading { level, .. } => format!("  level={level}"),
+                Kind::ListItem { depth } if depth > 0 => format!("  level={depth}"),
+                _ => String::new(),
             };
             // A closed pipe (`| head`) is a normal way to end, not a panic.
             if writeln!(
                 out,
                 "{:>3}  {:<12} L{}-{}{}",
                 b.id,
-                b.kind,
+                b.kind.label(),
                 b.start(),
                 b.end(),
                 level

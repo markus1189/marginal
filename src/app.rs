@@ -902,14 +902,18 @@ impl App {
         match self.sel {
             Sel::Here => self
                 .current_block()
-                .map(|i| self.blocks[i].kind.to_string())
+                .map(|i| self.blocks[i].kind.label().to_string())
                 .unwrap_or_default(),
             Sel::Blocks { anchor } => match self.current_block() {
                 Some(cur) if cur != anchor => {
                     let (a, b) = (anchor.min(cur), anchor.max(cur));
-                    format!("{}..{}", self.blocks[a].kind, self.blocks[b].kind)
+                    format!(
+                        "{}..{}",
+                        self.blocks[a].kind.label(),
+                        self.blocks[b].kind.label()
+                    )
                 }
-                Some(cur) => self.blocks[cur].kind.to_string(),
+                Some(cur) => self.blocks[cur].kind.label().to_string(),
                 None => String::new(),
             },
             Sel::Lines { .. } => "lines".into(),
@@ -1760,7 +1764,7 @@ Use `parse_document` and the [comrak docs](https://docs.rs) here.
     fn starts_on_the_first_block() {
         let a = app();
         assert_eq!(a.cursor, Pos::new(1, 1));
-        assert_eq!(a.blocks[a.current_block().unwrap()].kind, "heading");
+        assert_eq!(a.blocks[a.current_block().unwrap()].kind.label(), "heading");
     }
 
     #[test]
@@ -2003,7 +2007,7 @@ Use `parse_document` and the [comrak docs](https://docs.rs) here.
         let got: Vec<(&str, usize, usize, String)> = a
             .blocks
             .iter()
-            .map(|b| (b.kind, b.start(), b.end(), a.slice(b.span)))
+            .map(|b| (b.kind.label(), b.start(), b.end(), a.slice(b.span)))
             .collect();
         assert_eq!(
             got,
@@ -2931,7 +2935,7 @@ https://example.dev/a/very/long/path in it as well.
         let kinds: Vec<_> = a
             .blocks
             .iter()
-            .map(|b| (b.kind, b.start(), b.end()))
+            .map(|b| (b.kind.label(), b.start(), b.end()))
             .collect();
         assert_eq!(
             kinds,
@@ -4128,7 +4132,7 @@ Say the word and I will implement any tier.
     #[test]
     fn pretty_mode_aligns_no_tables_in_a_document_that_has_no_table_units() {
         let mut a = tex();
-        assert!(!a.blocks.iter().any(|b| b.kind == "table-row"));
+        assert!(!a.blocks.iter().any(|b| b.kind.label() == "table-row"));
         for width in 1..=60 {
             a.body_width = width;
             for line in 1..=a.line_count() {

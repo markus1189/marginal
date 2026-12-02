@@ -117,13 +117,84 @@ impl Span {
     }
 }
 
+/// What a unit or tree node is. The numbers live in the variants they mean
+/// something for: a heading's level and a list item's nesting depth are not
+/// the same quantity, and every other kind has neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Document,
+    /// Not a comrak node: a heading plus the siblings it governs (`sections`).
+    Section {
+        level: usize,
+    },
+    Paragraph,
+    /// `setext` is true for a heading underlined with `===` or `---` rather
+    /// than opened by a `#` run, so its first line has no marker on it.
+    Heading {
+        level: usize,
+        setext: bool,
+    },
+    Code,
+    Html,
+    FrontMatter,
+    Hr,
+    Table,
+    TableRow,
+    TableCell,
+    BlockQuote,
+    Footnote,
+    /// `depth` is 0 for a top-level item and one more per enclosing sublist.
+    ListItem {
+        depth: usize,
+    },
+    List,
+    CodeSpan,
+    Link,
+    Image,
+    Strong,
+    Emph,
+    Strike,
+    HtmlInline,
+    Text,
+}
+
+impl Kind {
+    /// The name every external surface shows: `--dump-blocks`, the result
+    /// JSON's `blockKind`, the status line and the feedback markdown.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Document => "document",
+            Self::Section { .. } => "section",
+            Self::Paragraph => "paragraph",
+            Self::Heading { .. } => "heading",
+            Self::Code => "code",
+            Self::Html => "html",
+            Self::FrontMatter => "front-matter",
+            Self::Hr => "hr",
+            Self::Table => "table",
+            Self::TableRow => "table-row",
+            Self::TableCell => "table-cell",
+            Self::BlockQuote => "blockquote",
+            Self::Footnote => "footnote",
+            Self::ListItem { .. } => "list-item",
+            Self::List => "list",
+            Self::CodeSpan => "code-span",
+            Self::Link => "link",
+            Self::Image => "image",
+            Self::Strong => "strong",
+            Self::Emph => "emph",
+            Self::Strike => "strike",
+            Self::HtmlInline => "html-inline",
+            Self::Text => "text",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     pub id: usize,
-    pub kind: &'static str,
+    pub kind: Kind,
     pub span: Span,
-    /// Heading level, or list nesting depth. 0 when not applicable.
-    pub level: usize,
 }
 
 impl Block {
@@ -141,17 +212,8 @@ impl Block {
 /// A node in the containment hierarchy — block level and inline level alike.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeNode {
-    pub kind: &'static str,
+    pub kind: Kind,
     pub span: Span,
-    /// True only for a setext heading — one underlined with `===` or `---`
-    /// rather than opened by a `#` run, so its first line is ordinary text with
-    /// no marker on it. `kind` cannot carry this: `kind_of` also labels the
-    /// navigation units, and those labels reach `--dump-blocks`, the annotation
-    /// JSON and the status line.
-    pub setext: bool,
-    /// Heading level for a `heading` and for the `section` it opens; 0 for
-    /// every other kind.
-    pub level: usize,
     pub children: Vec<Self>,
 }
 
@@ -474,31 +536,35 @@ fn pipe_shift<'a>(root: &'a AstNode<'a>, lines: &[&str]) -> PipeShift {
     PipeShift { runs }
 }
 
-const fn kind_of(v: &NodeValue) -> Option<&'static str> {
+/// `depth` fills a list item's; nothing else reads it.
+const fn kind_of(v: &NodeValue, depth: usize) -> Option<Kind> {
     Some(match v {
         // block level
-        NodeValue::Paragraph => "paragraph",
-        NodeValue::Heading(_) => "heading",
-        NodeValue::CodeBlock(_) => "code",
-        NodeValue::HtmlBlock(_) => "html",
-        NodeValue::FrontMatter(_) => "front-matter",
-        NodeValue::ThematicBreak => "hr",
-        NodeValue::Table(_) => "table",
-        NodeValue::TableRow(_) => "table-row",
-        NodeValue::TableCell => "table-cell",
-        NodeValue::BlockQuote => "blockquote",
-        NodeValue::FootnoteDefinition(_) => "footnote",
-        NodeValue::Item(_) | NodeValue::TaskItem(_) => "list-item",
-        NodeValue::List(_) => "list",
+        NodeValue::Paragraph => Kind::Paragraph,
+        NodeValue::Heading(h) => Kind::Heading {
+            level: h.level as usize,
+            setext: h.setext,
+        },
+        NodeValue::CodeBlock(_) => Kind::Code,
+        NodeValue::HtmlBlock(_) => Kind::Html,
+        NodeValue::FrontMatter(_) => Kind::FrontMatter,
+        NodeValue::ThematicBreak => Kind::Hr,
+        NodeValue::Table(_) => Kind::Table,
+        NodeValue::TableRow(_) => Kind::TableRow,
+        NodeValue::TableCell => Kind::TableCell,
+        NodeValue::BlockQuote => Kind::BlockQuote,
+        NodeValue::FootnoteDefinition(_) => Kind::Footnote,
+        NodeValue::Item(_) | NodeValue::TaskItem(_) => Kind::ListItem { depth },
+        NodeValue::List(_) => Kind::List,
         // inline level
-        NodeValue::Code(_) => "code-span",
-        NodeValue::Link(_) => "link",
-        NodeValue::Image(_) => "image",
-        NodeValue::Strong => "strong",
-        NodeValue::Emph => "emph",
-        NodeValue::Strikethrough => "strike",
-        NodeValue::HtmlInline(_) => "html-inline",
-        NodeValue::Text(_) => "text",
+        NodeValue::Code(_) => Kind::CodeSpan,
+        NodeValue::Link(_) => Kind::Link,
+        NodeValue::Image(_) => Kind::Image,
+        NodeValue::Strong => Kind::Strong,
+        NodeValue::Emph => Kind::Emph,
+        NodeValue::Strikethrough => Kind::Strike,
+        NodeValue::HtmlInline(_) => Kind::HtmlInline,
+        NodeValue::Text(_) => Kind::Text,
         _ => return None,
     })
 }
@@ -528,7 +594,7 @@ pub const MAX_DEPTH: usize = 1000;
 // Flat navigation units
 // ---------------------------------------------------------------------------
 
-/// `depth` is the list nesting a unit reports as its `level`; `nest` is how far
+/// `depth` is the list nesting a list item carries in `Kind::ListItem`; `nest` is how far
 /// down the AST the walk already is, which only [`MAX_DEPTH`] reads.
 fn walk_flat<'a>(
     node: &'a AstNode<'a>,
@@ -557,8 +623,8 @@ fn walk_child<'a>(
 
     // Past the cap, whatever this is becomes one unit covering all of it.
     if nest >= MAX_DEPTH {
-        if let Some(kind) = kind_of(&value) {
-            push(out, kind, span, depth);
+        if let Some(kind) = kind_of(&value, depth) {
+            push(out, kind, span);
         }
         return;
     }
@@ -596,16 +662,16 @@ fn walk_child<'a>(
                 // last row takes it, exactly as any other row would.
                 rs.end = Pos::new(span.end.line, line_len(lines, span.end.line).max(1));
             }
-            push(out, "table-row", rs, 0);
+            push(out, Kind::TableRow, rs);
         }
         return;
     }
 
-    let Some(kind) = kind_of(&value) else {
+    let Some(kind) = kind_of(&value, depth) else {
         return;
     };
 
-    if kind == "list-item" {
+    if matches!(kind, Kind::ListItem { .. }) {
         // The item's range spans its nested sublist; trim it so item and
         // sublist never overlap, then walk the children in order. Descending
         // into sublists *only* used to drop everything after one: a follow-up
@@ -634,7 +700,7 @@ fn walk_child<'a>(
             let l = ns.saturating_sub(1).max(s.start.line);
             s.end = Pos::new(l, line_len(lines, l).max(1));
         }
-        push(out, kind, s, depth);
+        push(out, kind, s);
         for grandchild in child.children() {
             if is_list(&grandchild.data.borrow().value) {
                 walk_flat(grandchild, lines, depth + 1, nest + 1, out);
@@ -646,19 +712,14 @@ fn walk_child<'a>(
         return;
     }
 
-    let level = match &value {
-        NodeValue::Heading(h) => h.level as usize,
-        _ => 0,
-    };
-    push(out, kind, span, level);
+    push(out, kind, span);
 }
 
-fn push(out: &mut Vec<Block>, kind: &'static str, span: Span, level: usize) {
+fn push(out: &mut Vec<Block>, kind: Kind, span: Span) {
     out.push(Block {
         id: out.len(),
         kind,
         span,
-        level,
     });
 }
 
@@ -699,20 +760,28 @@ pub fn block_at(blocks: &[Block], line: usize) -> Option<usize> {
 // Containment hierarchy
 // ---------------------------------------------------------------------------
 
+/// `depth` is the list nesting of `node`'s own items, counted as `walk_child`
+/// counts it for the flat units: only a list directly inside an item goes one
+/// deeper.
 fn walk_tree<'a>(
     node: &'a AstNode<'a>,
     lines: &[&str],
     shift: &PipeShift,
     nest: usize,
+    depth: usize,
 ) -> Vec<TreeNode> {
     let mut out = Vec::new();
     // A node at the cap stays in the tree, as a leaf.
     if nest >= MAX_DEPTH {
         return out;
     }
+    let in_item = matches!(
+        node.data.borrow().value,
+        NodeValue::Item(_) | NodeValue::TaskItem(_)
+    );
     for child in node.children() {
         let value = child.data.borrow().value.clone();
-        let kind = kind_of(&value);
+        let kind = kind_of(&value, depth);
         let mut sp = child.data.borrow().sourcepos;
         // Only the inline columns are measured against unescaped text; the
         // block spans a run is anchored to would be broken by the same move.
@@ -721,16 +790,16 @@ fn walk_tree<'a>(
             sp.end.column = shift.source_column(sp.end.line, sp.end.column);
         }
         let span = norm(sp, lines);
-        let kids = walk_tree(child, lines, shift, nest + 1);
+        let kid_depth = if in_item && is_list(&value) {
+            depth + 1
+        } else {
+            depth
+        };
+        let kids = walk_tree(child, lines, shift, nest + 1, kid_depth);
         match kind {
             Some(kind) => out.push(TreeNode {
                 kind,
                 span,
-                setext: matches!(&value, NodeValue::Heading(h) if h.setext),
-                level: match &value {
-                    NodeValue::Heading(h) => h.level as usize,
-                    _ => 0,
-                },
                 children: kids,
             }),
             // Soft/hard breaks and similar: splice their children in rather
@@ -748,19 +817,17 @@ pub fn parse_tree(src: &str) -> TreeNode {
     let arena = Arena::new();
     let root = parse_document(&arena, src, &options());
     let shift = pipe_shift(root, &lines);
-    let mut top = walk_tree(root, &lines, &shift, 0);
+    let mut top = walk_tree(root, &lines, &shift, 0, 0);
     // comrak moves footnote definitions to the end of the document, so its
     // child order is not source order. Sections group by position, so they
     // need source order; nothing else reads the order of siblings.
     top.sort_by_key(|n| (n.span.start, n.span.end));
     TreeNode {
-        kind: "document",
+        kind: Kind::Document,
         span: Span {
             start: Pos::new(1, 1),
             end: Pos::new(total, line_len(&lines, total).max(1)),
         },
-        setext: false,
-        level: 0,
         children: sections(top),
     }
 }
@@ -799,18 +866,19 @@ fn sections(children: Vec<TreeNode>) -> Vec<TreeNode> {
     let mut out = Vec::new();
     let mut open: Vec<TreeNode> = Vec::new();
     for c in children {
-        if c.kind == "heading" {
-            while open.last().is_some_and(|s| s.level >= c.level) {
+        if let Kind::Heading { level, .. } = c.kind {
+            while open
+                .last()
+                .is_some_and(|s| matches!(s.kind, Kind::Section { level: l } if l >= level))
+            {
                 close(&mut open, &mut out);
             }
             open.push(TreeNode {
-                kind: "section",
+                kind: Kind::Section { level },
                 span: Span {
                     start: Pos::new(c.span.start.line, 1),
                     end: c.span.end,
                 },
-                setext: false,
-                level: c.level,
                 children: vec![c],
             });
         } else if let Some(s) = open.last_mut() {
@@ -836,7 +904,7 @@ pub fn containment_stack(root: &TreeNode, pos: Pos) -> Vec<(&'static str, Span)>
         for c in &n.children {
             go(c, pos, out);
         }
-        out.push((n.kind, n.span));
+        out.push((n.kind.label(), n.span));
     }
     let mut raw = Vec::new();
     go(root, pos, &mut raw);
@@ -860,10 +928,17 @@ pub fn containment_stack(root: &TreeNode, pos: Pos) -> Vec<(&'static str, Span)>
 
 /// Inline node kinds — the things `+`/`-` can narrow onto, and therefore the
 /// things worth stepping between.
-fn is_inline(kind: &str) -> bool {
+const fn is_inline(kind: Kind) -> bool {
     matches!(
         kind,
-        "code-span" | "link" | "image" | "strong" | "emph" | "strike" | "html-inline" | "text"
+        Kind::CodeSpan
+            | Kind::Link
+            | Kind::Image
+            | Kind::Strong
+            | Kind::Emph
+            | Kind::Strike
+            | Kind::HtmlInline
+            | Kind::Text
     )
 }
 
@@ -911,10 +986,10 @@ fn fold_inline(
 /// Kinds whose interior is not prose. A `?` inside one is punctuation in some
 /// other language — a glob, a regex, a ternary, a query string — and stopping
 /// on it is how a jump key loses the reader's trust.
-fn is_verbatim(kind: &str) -> bool {
+const fn is_verbatim(kind: Kind) -> bool {
     matches!(
         kind,
-        "code" | "code-span" | "html" | "html-inline" | "front-matter"
+        Kind::Code | Kind::CodeSpan | Kind::Html | Kind::HtmlInline | Kind::FrontMatter
     )
 }
 
@@ -922,8 +997,11 @@ fn is_verbatim(kind: &str) -> bool {
 /// can be. Every other byte of the file is markup or something the parser
 /// consumed without building a node: a link reference definition, or a
 /// footnote definition nothing cites.
-fn is_prose(kind: &str) -> bool {
-    matches!(kind, "paragraph" | "heading" | "table-cell")
+const fn is_prose(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Paragraph | Kind::Heading { .. } | Kind::TableCell
+    )
 }
 
 /// The spans a `?` may stand in (`prose`) and, inside those, the ones it may
@@ -1058,12 +1136,12 @@ fn ordinal_marker(line: &str, from: usize) -> bool {
 pub fn steps(root: &TreeNode, src: &str) -> Vec<Pos> {
     fn go(n: &TreeNode, lines: &[&str], nested: bool, out: &mut Vec<Pos>) {
         for c in &n.children {
-            let list = c.kind == "list";
+            let list = c.kind == Kind::List;
             if list && !nested {
                 let items: Vec<&TreeNode> = c
                     .children
                     .iter()
-                    .filter(|k| k.kind == "list-item")
+                    .filter(|k| matches!(k.kind, Kind::ListItem { .. }))
                     .collect();
                 let ordered = items.first().is_some_and(|i| {
                     let l = lines.get(i.span.start.line - 1).copied().unwrap_or("");
@@ -1205,7 +1283,7 @@ still para.
     fn flat(src: &str) -> Vec<(&'static str, usize, usize)> {
         parse(src)
             .into_iter()
-            .map(|b| (b.kind, b.start(), b.end()))
+            .map(|b| (b.kind.label(), b.start(), b.end()))
             .collect()
     }
 
@@ -1230,13 +1308,13 @@ still para.
     fn tier1_table_navigates_by_row_not_as_one_lump() {
         let rows: Vec<_> = parse(DOC)
             .into_iter()
-            .filter(|b| b.kind == "table-row")
+            .filter(|b| b.kind.label() == "table-row")
             .collect();
         assert_eq!(rows.len(), 2);
         // the delimiter row has no node of its own; it rides with the header
         assert_eq!((rows[0].start(), rows[0].end()), (14, 15));
         assert_eq!((rows[1].start(), rows[1].end()), (16, 16));
-        assert!(!parse(DOC).iter().any(|b| b.kind == "table"));
+        assert!(!parse(DOC).iter().any(|b| b.kind.label() == "table"));
     }
 
     /// The delimiter row rode with the header only when a *next* row existed to
@@ -1258,7 +1336,7 @@ still para.
     fn tier1_blockquote_navigates_by_inner_block() {
         let src = "> First para.\n>\n> Second para.\n";
         assert_eq!(flat(src), vec![("paragraph", 1, 1), ("paragraph", 3, 3)]);
-        assert!(!parse(src).iter().any(|b| b.kind == "blockquote"));
+        assert!(!parse(src).iter().any(|b| b.kind.label() == "blockquote"));
     }
 
     /// Tables inside list items, in every position the item trim has to handle:
@@ -1428,12 +1506,15 @@ still para.
     fn fence_contents_are_not_headings() {
         assert!(!parse(DOC)
             .iter()
-            .any(|b| b.kind == "heading" && b.start() == 11));
+            .any(|b| b.kind.label() == "heading" && b.start() == 11));
     }
 
     #[test]
     fn code_block_includes_both_fences() {
-        let c = parse(DOC).into_iter().find(|b| b.kind == "code").unwrap();
+        let c = parse(DOC)
+            .into_iter()
+            .find(|b| b.kind.label() == "code")
+            .unwrap();
         assert_eq!((c.start(), c.end()), (10, 12));
     }
 
@@ -1441,7 +1522,7 @@ still para.
     fn nested_item_does_not_overlap_its_parent() {
         let items: Vec<_> = parse(DOC)
             .into_iter()
-            .filter(|b| b.kind == "list-item")
+            .filter(|b| b.kind.label() == "list-item")
             .collect();
         assert_eq!(items.len(), 3);
         assert_eq!((items[1].start(), items[1].end()), (7, 7));
@@ -1464,9 +1545,9 @@ still para.
     #[test]
     fn block_at_finds_container_and_falls_back_upward() {
         let b = parse(DOC);
-        assert_eq!(b[block_at(&b, 1).unwrap()].kind, "heading");
-        assert_eq!(b[block_at(&b, 11).unwrap()].kind, "code");
-        assert_eq!(b[block_at(&b, 5).unwrap()].kind, "paragraph");
+        assert_eq!(b[block_at(&b, 1).unwrap()].kind.label(), "heading");
+        assert_eq!(b[block_at(&b, 11).unwrap()].kind.label(), "code");
+        assert_eq!(b[block_at(&b, 5).unwrap()].kind.label(), "paragraph");
     }
 
     #[test]
@@ -1626,7 +1707,7 @@ still para.
             if is_inline(n.kind) && n.span.start.line == n.span.end.line {
                 let line = lines[n.span.start.line - 1];
                 out.push((
-                    n.kind,
+                    n.kind.label(),
                     line[n.span.start.col - 1..n.span.end.col].to_string(),
                 ));
             }
@@ -1923,7 +2004,7 @@ e para
         let top: Vec<_> = t
             .children
             .iter()
-            .map(|n| (n.kind, n.span.start.line, n.span.end.line))
+            .map(|n| (n.kind.label(), n.span.start.line, n.span.end.line))
             .collect();
         assert_eq!(
             top,
@@ -1960,13 +2041,40 @@ e para
     #[test]
     fn a_heading_inside_a_container_opens_no_section() {
         fn any_section(n: &TreeNode) -> bool {
-            n.kind == "section" || n.children.iter().any(any_section)
+            n.kind.label() == "section" || n.children.iter().any(any_section)
         }
         for src in [
             "> # Q\n>\n> quoted\n\nafter\n",
             "- # L\n\n  item text\n\nafter\n",
         ] {
             assert!(!any_section(&parse_tree(src)), "{src:?}");
+        }
+    }
+
+    /// A tree item and the flat unit at its position carry one `Kind`, so the
+    /// tree's depth count must agree with `walk_child`'s — including a list
+    /// inside a quote inside an item, which `walk_child` does not count.
+    #[test]
+    fn tree_and_flat_list_items_agree_on_depth() {
+        fn items(n: &TreeNode, out: &mut Vec<(Pos, Kind)>) {
+            if matches!(n.kind, Kind::ListItem { .. }) {
+                out.push((n.span.start, n.kind));
+            }
+            for c in &n.children {
+                items(c, out);
+            }
+        }
+        let src = "- a\n  - b\n    - c\n  > - q\n- - d\n";
+        let mut tree = Vec::new();
+        items(&parse_tree(src), &mut tree);
+        let flat: Vec<_> = parse(src)
+            .into_iter()
+            .map(|b| (b.span.start, b.kind))
+            .collect();
+        tree.sort_by_key(|(p, _)| *p);
+        assert_eq!(tree.len(), 6);
+        for t in &tree {
+            assert!(flat.contains(t), "{t:?} not among {flat:?}");
         }
     }
 
@@ -1979,11 +2087,18 @@ e para
         let t = parse_tree(src);
         let s = &t.children[0];
         assert_eq!(
-            (s.kind, s.level, s.span.start),
-            ("section", 1, Pos::new(1, 1))
+            (s.kind, s.span.start),
+            (Kind::Section { level: 1 }, Pos::new(1, 1))
         );
-        let sub = s.children.iter().find(|c| c.kind == "section").unwrap();
-        assert_eq!((sub.level, sub.span.start), (2, Pos::new(6, 1)));
+        let sub = s
+            .children
+            .iter()
+            .find(|c| c.kind.label() == "section")
+            .unwrap();
+        assert_eq!(
+            (sub.kind, sub.span.start),
+            (Kind::Section { level: 2 }, Pos::new(6, 1))
+        );
         assert_eq!(sub.span.end.line, 8);
     }
 
@@ -1991,7 +2106,7 @@ e para
     /// separate walk, and every non-section node keeps its span.
     #[test]
     fn sections_leave_the_navigation_units_alone() {
-        let kinds: Vec<_> = parse(SECTIONS).iter().map(|b| b.kind).collect();
+        let kinds: Vec<_> = parse(SECTIONS).iter().map(|b| b.kind.label()).collect();
         assert!(!kinds.contains(&"section"));
         assert_eq!(kinds.len(), 11);
     }
