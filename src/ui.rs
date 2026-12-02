@@ -1099,7 +1099,7 @@ fn draw_peek(f: &mut Frame, area: Rect, app: &mut App) {
 fn annotation_here(app: &App, i: usize) -> bool {
     app.annotations
         .get(i)
-        .is_some_and(|a| app.cursor.line >= a.start_line && app.cursor.line <= a.end_line)
+        .is_some_and(|a| a.covers_line(app.cursor.line))
 }
 
 /// Which entry the pane must keep on screen, and the window that does it.
@@ -1148,19 +1148,20 @@ fn draw_annotations(f: &mut Frame, area: Rect, app: &App) {
                 // window: `x remove` acts on the cursor and the numbers are how
                 // you check you are about to remove the one you mean.
                 let i = top + row;
-                let loc = if a.is_general() {
-                    "document".to_string()
-                } else if a.whole_lines && a.start_line == a.end_line {
-                    format!("L{}", a.start_line)
-                } else if a.whole_lines {
-                    format!("L{}-{}", a.start_line, a.end_line)
-                } else if a.start_line == a.end_line {
-                    format!("L{}:{}-{}", a.start_line, a.start_col, a.end_col)
-                } else {
-                    format!(
-                        "L{}:{}-{}:{}",
-                        a.start_line, a.start_col, a.end_line, a.end_col
-                    )
+                let loc = match &a.at {
+                    None => "document".to_string(),
+                    Some(at) => {
+                        let (s, e) = (at.span.start, at.span.end);
+                        if at.whole_lines && s.line == e.line {
+                            format!("L{}", s.line)
+                        } else if at.whole_lines {
+                            format!("L{}-{}", s.line, e.line)
+                        } else if s.line == e.line {
+                            format!("L{}:{}-{}", s.line, s.col, e.col)
+                        } else {
+                            format!("L{}:{}-{}:{}", s.line, s.col, e.line, e.col)
+                        }
+                    }
                 };
                 Line::from(vec![
                     Span::styled(
@@ -1179,7 +1180,7 @@ fn draw_annotations(f: &mut Frame, area: Rect, app: &App) {
                         Style::default().fg(Color::Magenta),
                     ),
                     Span::styled(
-                        format!("{:<13} ", ellipsize(&a.block_kind, 13)),
+                        format!("{:<13} ", ellipsize(a.block_kind(), 13)),
                         Style::default().fg(Color::DarkGray),
                     ),
                     // The editor advertises C-j, so a comment can be several
@@ -2473,7 +2474,7 @@ mod tests {
         app.begin_comment();
         app.editor.set("down here");
         app.commit_comment();
-        assert_eq!(app.annotations[0].start_line, 399);
+        assert_eq!(app.annotations[0].loc_of().span.start.line, 399);
         app.goto_first();
 
         let buf = render_buf(&mut app, 40, 24);
@@ -2634,7 +2635,11 @@ mod tests {
         app.begin_comment();
         app.editor.set("about this one");
         app.commit_comment();
-        assert_eq!(app.annotations[0].start_line, 204, "not on a step's line");
+        assert_eq!(
+            app.annotations[0].loc_of().span.start.line,
+            204,
+            "not on a step's line"
+        );
 
         let buf = render_buf(&mut app, 40, 24);
         let marks = track_marks_on(&buf);
@@ -3259,7 +3264,7 @@ mod tests {
         app.begin_comment();
         app.editor.set("note");
         app.commit_comment();
-        assert_eq!(app.annotations[0].original_text, " short ");
+        assert_eq!(app.annotations[0].loc_of().original_text, " short ");
 
         render(&mut app, 60, 16);
         let pretty = serde_json::to_string(&app.result()).unwrap();
@@ -3812,7 +3817,10 @@ mod tests {
         app.begin_comment();
         app.editor.set("merge these bullets");
         app.commit_comment();
-        assert_eq!(app.annotations[0].block_kind, "list-item..list-item");
+        assert_eq!(
+            app.annotations[0].loc_of().block_kind,
+            "list-item..list-item"
+        );
         for w in [80u16, 95, 120] {
             let rows = annotation_rows(&render_buf(&mut app, w, 24));
             assert!(

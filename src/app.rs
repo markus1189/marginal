@@ -54,41 +54,53 @@ pub enum Sel {
     Region { depth: usize },
 }
 
-/// One comment. `kind` is `"comment"` for a comment on a span and
-/// `"general"` for one on the document as a whole.
-///
-/// A general comment has no span, and its location fields hold `0` — below
-/// every real line, which are 1-based — so every "is the cursor inside it"
-/// test (`annotations_on`, `x`, the pane's `▸`) is false for it without a
-/// special case, and a document-order sort puts it first. The `0`s never leave
-/// the process: `Serialize` below writes a general comment as `id`, `type` and
-/// `text` only, so a consumer cannot mistake it for a comment on line 0.
+/// One comment: on a span of the document, or — with no `at` — on the
+/// document as a whole.
 #[derive(Debug, Clone)]
 pub struct Annotation {
     pub id: String,
-    pub kind: &'static str,
+    pub at: Option<Location>,
+    pub text: String,
+}
+
+/// Where a comment on a span sits, and what it quoted when it was made.
+#[derive(Debug, Clone)]
+pub struct Location {
     pub block_kind: String,
-    pub start_line: usize,
-    pub start_col: usize,
-    pub end_line: usize,
-    pub end_col: usize,
+    pub span: Span,
     /// True when the span covers its lines entirely, so consumers can quote
     /// whole lines instead of a fragment.
     pub whole_lines: bool,
     pub original_text: String,
-    pub text: String,
 }
 
 impl Annotation {
     /// A comment on the document as a whole, rather than on a span of it.
-    pub fn is_general(&self) -> bool {
-        self.kind == "general"
+    pub const fn is_general(&self) -> bool {
+        self.at.is_none()
+    }
+
+    /// What the pane and the feedback headings call it.
+    pub fn block_kind(&self) -> &str {
+        self.at
+            .as_ref()
+            .map_or("general", |x| x.block_kind.as_str())
+    }
+
+    pub fn covers_line(&self, line: usize) -> bool {
+        self.at
+            .as_ref()
+            .is_some_and(|x| line >= x.span.start.line && line <= x.span.end.line)
     }
 
     fn is_on(&self, span: Span) -> bool {
-        !self.is_general()
-            && (self.start_line, self.start_col, self.end_line, self.end_col)
-                == (span.start.line, span.start.col, span.end.line, span.end.col)
+        self.at.as_ref().is_some_and(|x| x.span == span)
+    }
+
+    /// The location of a comment a test knows to be on a span.
+    #[cfg(test)]
+    pub const fn loc_of(&self) -> &Location {
+        self.at.as_ref().expect("a comment on a span")
     }
 }
 
@@ -101,23 +113,23 @@ const ANSWERS: [&str; 2] = ["yes", "no"];
 impl Serialize for Annotation {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct as _;
-        if self.is_general() {
+        let Some(at) = &self.at else {
             let mut m = s.serialize_struct("Annotation", 3)?;
             m.serialize_field("id", &self.id)?;
-            m.serialize_field("type", self.kind)?;
+            m.serialize_field("type", "general")?;
             m.serialize_field("text", &self.text)?;
             return m.end();
-        }
+        };
         let mut m = s.serialize_struct("Annotation", 10)?;
         m.serialize_field("id", &self.id)?;
-        m.serialize_field("type", self.kind)?;
-        m.serialize_field("blockKind", &self.block_kind)?;
-        m.serialize_field("startLine", &self.start_line)?;
-        m.serialize_field("startCol", &self.start_col)?;
-        m.serialize_field("endLine", &self.end_line)?;
-        m.serialize_field("endCol", &self.end_col)?;
-        m.serialize_field("wholeLines", &self.whole_lines)?;
-        m.serialize_field("originalText", &self.original_text)?;
+        m.serialize_field("type", "comment")?;
+        m.serialize_field("blockKind", &at.block_kind)?;
+        m.serialize_field("startLine", &at.span.start.line)?;
+        m.serialize_field("startCol", &at.span.start.col)?;
+        m.serialize_field("endLine", &at.span.end.line)?;
+        m.serialize_field("endCol", &at.span.end.col)?;
+        m.serialize_field("wholeLines", &at.whole_lines)?;
+        m.serialize_field("originalText", &at.original_text)?;
         m.serialize_field("text", &self.text)?;
         m.end()
     }
@@ -920,7 +932,7 @@ impl App {
     pub fn annotations_on(&self, line: usize) -> usize {
         self.annotations
             .iter()
-            .filter(|a| line >= a.start_line && line <= a.end_line)
+            .filter(|a| a.covers_line(line))
             .count()
     }
 
@@ -1270,9 +1282,7 @@ impl App {
     /// would remove, so the two keys never disagree about which one you mean.
     fn line_annotation_at_cursor(&self) -> Option<usize> {
         let line = self.cursor.line;
-        self.annotations
-            .iter()
-            .rposition(|a| !a.is_general() && line >= a.start_line && line <= a.end_line)
+        self.annotations.iter().rposition(|a| a.covers_line(line))
     }
 
     /// Reopen annotation `i` in the comment editor with its text in place.
@@ -1311,15 +1321,14 @@ impl App {
                 let Some(a) = self.annotations.iter().find(|a| &a.id == id) else {
                     return format!("edit {id}");
                 };
-                return if a.is_general() {
-                    format!("edit {id}, general comment")
-                } else if a.start_line == a.end_line {
-                    format!("edit {id} on {} L{}", a.block_kind, a.start_line)
+                let Some(at) = &a.at else {
+                    return format!("edit {id}, general comment");
+                };
+                let (from, to) = (at.span.start.line, at.span.end.line);
+                return if from == to {
+                    format!("edit {id} on {} L{from}", at.block_kind)
                 } else {
-                    format!(
-                        "edit {id} on {} L{}-{}",
-                        a.block_kind, a.start_line, a.end_line
-                    )
+                    format!("edit {id} on {} L{from}-{to}", at.block_kind)
                 };
             }
             Target::Selection => {}
@@ -1355,18 +1364,7 @@ impl App {
         if target == Target::General {
             let id = format!("a{}", self.next_id);
             self.next_id += 1;
-            self.annotations.push(Annotation {
-                id,
-                kind: "general",
-                block_kind: "general".into(),
-                start_line: 0,
-                start_col: 0,
-                end_line: 0,
-                end_col: 0,
-                whole_lines: false,
-                original_text: String::new(),
-                text,
-            });
+            self.annotations.push(Annotation { id, at: None, text });
             self.status = format!("{} annotation(s)", self.annotations.len());
             return;
         }
@@ -1384,14 +1382,12 @@ impl App {
         self.next_id += 1;
         self.annotations.push(Annotation {
             id: id.clone(),
-            kind: "comment",
-            block_kind: kind,
-            start_line: span.start.line,
-            start_col: span.start.col,
-            end_line: span.end.line,
-            end_col: span.end.col,
-            whole_lines: self.is_whole_lines(span),
-            original_text: quoted,
+            at: Some(Location {
+                block_kind: kind,
+                span,
+                whole_lines: self.is_whole_lines(span),
+                original_text: quoted,
+            }),
             text,
         });
         id
@@ -1494,8 +1490,8 @@ impl App {
         let mut out: Vec<(Pos, &'static str)> = self
             .annotations
             .iter()
-            .filter(|a| !a.is_general())
-            .map(|a| (Pos::new(a.start_line, a.start_col), "annotation"))
+            .filter_map(|a| a.at.as_ref())
+            .map(|x| (x.span.start, "annotation"))
             .chain(
                 self.questions
                     .iter()
@@ -1524,8 +1520,8 @@ impl App {
         let stops = self
             .annotations
             .iter()
-            .filter(|a| !a.is_general())
-            .map(|a| (Pos::new(a.start_line, a.start_col), "annotation"))
+            .filter_map(|a| a.at.as_ref())
+            .map(|x| (x.span.start, "annotation"))
             .chain(
                 self.questions
                     .iter()
@@ -1660,22 +1656,21 @@ impl App {
 
     fn loc(&self, a: &Annotation) -> String {
         let name = self.display_name();
-        if a.is_general() {
-            // A bare name: the comment is about the file, not a place in it.
-            name.to_string()
-        } else if a.whole_lines {
-            if a.start_line == a.end_line {
-                format!("{}:{}", name, a.start_line)
+        // A bare name: the comment is about the file, not a place in it.
+        let Some(at) = &a.at else {
+            return name.to_string();
+        };
+        let (s, e) = (at.span.start, at.span.end);
+        if at.whole_lines {
+            if s.line == e.line {
+                format!("{name}:{}", s.line)
             } else {
-                format!("{}:{}-{}", name, a.start_line, a.end_line)
+                format!("{name}:{}-{}", s.line, e.line)
             }
-        } else if a.start_line == a.end_line {
-            format!("{}:{}:{}-{}", name, a.start_line, a.start_col, a.end_col)
+        } else if s.line == e.line {
+            format!("{name}:{}:{}-{}", s.line, s.col, e.col)
         } else {
-            format!(
-                "{}:{}:{}-{}:{}",
-                name, a.start_line, a.start_col, a.end_line, a.end_col
-            )
+            format!("{name}:{}:{}-{}:{}", s.line, s.col, e.line, e.col)
         }
     }
 
@@ -1691,8 +1686,9 @@ impl App {
     /// `a3` before `a1` is how a consumer can tell the two orders apart.
     fn in_document_order(&self) -> Vec<&Annotation> {
         let mut out: Vec<&Annotation> = self.annotations.iter().collect();
-        // General comments first: they frame everything after them.
-        out.sort_by_key(|a| (!a.is_general(), a.start_line, a.start_col));
+        // General comments first: they frame everything after them. `None`
+        // sorts before every `Some`, which is that rule, not an accident.
+        out.sort_by_key(|a| a.at.as_ref().map(|x| x.span.start));
         out
     }
 
@@ -1702,8 +1698,9 @@ impl App {
         }
         let mut out = format!("# Review feedback: {}\n", self.display_name());
         for a in self.in_document_order() {
-            let _ = write!(out, "\n## {} · {}\n", self.loc(a), a.block_kind);
-            for l in a.original_text.lines() {
+            let _ = write!(out, "\n## {} · {}\n", self.loc(a), a.block_kind());
+            let quoted = a.at.as_ref().map_or("", |x| x.original_text.as_str());
+            for l in quoted.lines() {
                 let _ = writeln!(out, "> {l}");
             }
             let _ = write!(out, "\n{}\n", quote_comment(&a.text));
@@ -1883,7 +1880,7 @@ Use `parse_document` and the [comrak docs](https://docs.rs) here.
         let mut a = App::open("q.md".into(), src, Format::Markdown);
         commit(&mut a, "why?");
 
-        let quoted = &a.annotations[0].original_text;
+        let quoted = &a.annotations[0].loc_of().original_text;
         assert!(
             quoted.lines().all(|l| !l.starts_with('>')),
             "container marker survived on some lines: {quoted:?}"
@@ -1905,7 +1902,7 @@ Use `parse_document` and the [comrak docs](https://docs.rs) here.
         let mut b = App::open("n.md".into(), nested, Format::Markdown);
         b.cursor = Pos::new(2, 3);
         commit(&mut b, "why?");
-        let q = &b.annotations[0].original_text;
+        let q = &b.annotations[0].loc_of().original_text;
         assert!(!q.lines().any(|l| l.starts_with("    ")), "{q:?}");
 
         // A tab after the marker is chrome too. It is not in the alphabet the
@@ -2285,7 +2282,7 @@ Use `parse_document` and the [comrak docs](https://docs.rs) here.
         let want: Vec<String> = a
             .in_document_order()
             .into_iter()
-            .map(|x| format!("{} · {}", a.loc(x), x.block_kind))
+            .map(|x| format!("{} · {}", a.loc(x), x.block_kind()))
             .collect();
         let heads: Vec<&Blk> = blks
             .iter()
@@ -3010,10 +3007,13 @@ https://example.dev/a/very/long/path in it as well.
         a.contract(); // paragraph -> code span
         commit(&mut a, "call it once");
         let ann = &a.annotations[0];
-        assert_eq!((ann.start_line, ann.end_line), (6, 6));
-        assert_eq!(ann.original_text, "`parse_document`");
-        assert!(!ann.whole_lines);
-        assert_eq!(ann.block_kind, "code-span");
+        assert_eq!(
+            (ann.loc_of().span.start.line, ann.loc_of().span.end.line),
+            (6, 6)
+        );
+        assert_eq!(ann.loc_of().original_text, "`parse_document`");
+        assert!(!ann.loc_of().whole_lines);
+        assert_eq!(ann.loc_of().block_kind, "code-span");
     }
 
     #[test]
@@ -3021,9 +3021,9 @@ https://example.dev/a/very/long/path in it as well.
         let mut a = app();
         a.move_block(1);
         commit(&mut a, "model layer");
-        assert!(a.annotations[0].whole_lines);
+        assert!(a.annotations[0].loc_of().whole_lines);
         assert_eq!(
-            a.annotations[0].original_text,
+            a.annotations[0].loc_of().original_text,
             "- [ ] Add validation to the login form"
         );
     }
@@ -3229,7 +3229,7 @@ https://example.dev/a/very/long/path in it as well.
         let order: Vec<(&str, usize, &str)> = out
             .annotations
             .iter()
-            .map(|x| (x.id.as_str(), x.start_line, x.text.as_str()))
+            .map(|x| (x.id.as_str(), x.loc_of().span.start.line, x.text.as_str()))
             .collect();
         assert_eq!(
             order,
@@ -3364,11 +3364,8 @@ https://example.dev/a/very/long/path in it as well.
         assert_eq!(a.annotations.len(), 2);
         let (old, new) = (&before[1], &a.annotations[1]);
         assert_eq!(new.id, old.id);
-        assert_eq!(
-            (new.start_line, new.start_col, new.end_line, new.end_col),
-            (old.start_line, old.start_col, old.end_line, old.end_col)
-        );
-        assert_eq!(new.original_text, old.original_text);
+        assert_eq!(new.loc_of().span, old.loc_of().span);
+        assert_eq!(new.loc_of().original_text, old.loc_of().original_text);
         assert_eq!(new.text, "  rewritten\n  twice");
         assert_eq!(a.annotations[0].text, "older", "the other one is untouched");
         assert_eq!(a.status, "a2 updated");
@@ -3521,17 +3518,17 @@ https://example.dev/a/very/long/path in it as well.
         let (got, want) = (&a.annotations[0], &typed.annotations[0]);
         assert_eq!(
             (
-                got.block_kind.as_str(),
-                got.start_line,
-                got.end_col,
-                &got.original_text,
+                got.loc_of().block_kind.as_str(),
+                got.loc_of().span.start.line,
+                got.loc_of().span.end.col,
+                &got.loc_of().original_text,
                 &got.text
             ),
             (
-                want.block_kind.as_str(),
-                want.start_line,
-                want.end_col,
-                &want.original_text,
+                want.loc_of().block_kind.as_str(),
+                want.loc_of().span.start.line,
+                want.loc_of().span.end.col,
+                &want.loc_of().original_text,
                 &want.text
             ),
         );
@@ -3628,7 +3625,7 @@ https://example.dev/a/very/long/path in it as well.
         let spans: Vec<_> = a
             .annotations
             .iter()
-            .map(|x| (x.start_line, x.text.as_str()))
+            .map(|x| (x.loc_of().span.start.line, x.text.as_str()))
             .collect();
         assert_eq!(
             spans,
@@ -4024,7 +4021,7 @@ Say the word and I will implement any tier.
         commit(&mut a, "why is this blank");
         let out = a.result();
         assert_eq!(out.source.lines, 1);
-        assert_eq!(out.annotations[0].start_line, 1);
+        assert_eq!(out.annotations[0].loc_of().span.start.line, 1);
     }
 
     /// `move_line` clamps into `1..=line_count()`, and `Ord::clamp` panics when
@@ -4079,9 +4076,12 @@ Say the word and I will implement any tier.
         commit(&mut a, "why is this indented");
 
         let ann = &a.annotations[0];
-        assert_eq!((ann.start_line, ann.end_line), (3, 4));
         assert_eq!(
-            ann.original_text,
+            (ann.loc_of().span.start.line, ann.loc_of().span.end.line),
+            (3, 4)
+        );
+        assert_eq!(
+            ann.loc_of().original_text,
             "> not a blockquote, just a line\n  \\item indented, and the indent is kept"
         );
 
@@ -4091,9 +4091,9 @@ Say the word and I will implement any tier.
         m.move_block(1);
         commit(&mut m, "why is this indented");
         assert!(
-            !m.annotations[0].original_text.contains('>'),
+            !m.annotations[0].loc_of().original_text.contains('>'),
             "markdown strips the chrome: {:?}",
-            m.annotations[0].original_text
+            m.annotations[0].loc_of().original_text
         );
     }
 
