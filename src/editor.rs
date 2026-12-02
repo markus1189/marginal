@@ -1,34 +1,23 @@
 //! The comment editor: a small multi-line buffer with readline bindings.
 //!
-//! Byte-indexed like everything else here, and every cursor move lands on a
-//! character boundary. Two different word definitions are implemented on
-//! purpose, matching readline:
-//!
-//! * `C-w` (`unix-word-rubout`) — whitespace-delimited, so it eats punctuation
-//! * `M-DEL` / `M-d` / `M-b` / `M-f` (`*-word`) — alphanumeric words
-//!
-//! No kill ring: killed text is gone.
+//! Byte-indexed, and every cursor move lands on a character boundary. Two word
+//! definitions, on purpose, matching readline: `C-w` is whitespace-delimited and
+//! eats punctuation; `M-DEL`, `M-d`, `M-b` and `M-f` are alphanumeric. No kill
+//! ring: killed text is gone.
 //!
 //! # History and the draft slot
 //!
-//! readline keeps the line you are composing in a slot of its own below the
-//! oldest… newest history entries, so recalling an entry can never cost you
-//! what you had typed. That slot is `stash`, and the model here is:
+//! As in readline, the line being composed sits in a slot below the history, so
+//! recalling an entry never costs the draft:
 //!
-//! * The draft is parked on the first `C-p` that leaves it, and **only** then.
-//!   Nothing typed afterwards overwrites it.
-//! * `C-n` past the newest entry puts it back and empties the slot; so does
-//!   `submit` / `start_fresh`, which throw the whole buffer away anyway.
-//! * `cancel` (Esc, `C-c`) empties it too, but into the history: the parked
-//!   draft and any composed buffer become the newest entries, so a cancelled
-//!   comment is one `C-p` away rather than gone.
-//! * Editing a recalled entry ends browsing but does not touch the slot. The
-//!   *edit* has no slot of its own: it lives as long as you stay on it and is
-//!   gone the moment you walk away with `C-p`. The next `C-p` resumes from the
-//!   newest entry rather than from the one that was edited.
-//!
-//! Losing an edit to a recalled comment is a simplification, deliberately
-//! taken; losing the draft is data loss, and one `C-p` used to be enough.
+//! * The first `C-p` that leaves the draft parks it; nothing typed afterwards
+//!   overwrites it.
+//! * `C-n` past the newest entry restores it and empties the slot. `submit` and
+//!   `start_fresh` empty it too.
+//! * `cancel` moves the parked draft and the composed buffer into the history.
+//! * An edit to a recalled entry ends browsing but not the slot. The edit lives
+//!   only while you stay on the entry; walking away discards it. This is a
+//!   deliberate simplification, since losing the draft would be data loss.
 
 #[derive(Debug, Default)]
 pub struct Editor {
@@ -38,9 +27,8 @@ pub struct Editor {
     history: Vec<String>,
     /// `None` while editing; `Some(i)` while browsing history.
     browsing: Option<usize>,
-    /// The draft slot: `Some` from the `C-p` that parked the user's own line
-    /// until the `C-n` that puts it back. Not the same question as `browsing`,
-    /// which an edit turns off while the draft is still parked.
+    /// The parked draft, from the `C-p` that parks it until the `C-n` that
+    /// restores it. Separate from `browsing`: an edit ends browsing, not parking.
     stash: Option<String>,
 }
 
@@ -72,7 +60,6 @@ impl Editor {
         self.stash = None;
     }
 
-    /// Record a submitted comment for `C-p` recall and reset for the next one.
     pub fn submit(&mut self) -> String {
         let out = self.text.clone();
         self.remember(&out);
@@ -80,24 +67,17 @@ impl Editor {
         out
     }
 
-    /// File `text` for `C-p` recall without it ever being in the buffer: the
-    /// one-key answers commit text nobody typed here.
+    /// Adds `text` to the recall history without putting it in the buffer.
     pub fn remember(&mut self, text: &str) {
         if !text.trim().is_empty() && self.history.last().map(String::as_str) != Some(text) {
             self.history.push(text.to_string());
         }
     }
 
-    /// Abandon the comment without losing it: whatever the user composed goes
-    /// into the history, so the next comment's `C-p` brings it back. Returns
-    /// whether anything was kept.
-    ///
-    /// Esc and `C-c` used to be `start_fresh`, and a cancel is one keystroke
-    /// away from the keys it shares a hand with — a long multi-line draft went
-    /// with no way back. What counts as "composed" is the draft slot's rule
-    /// turned outward: the parked draft if one is parked, and the buffer unless
-    /// it is a recalled entry nobody touched (that one is in the history
-    /// already). Blanks and an immediate repeat are skipped, as in `submit`.
+    /// Abandons the comment into the history instead of losing it: the parked
+    /// draft and the composed buffer become entries, so the next `C-p` recalls
+    /// them. An untouched recall is skipped, since the history holds it already.
+    /// Returns whether anything was kept.
     pub fn cancel(&mut self) -> bool {
         let untouched_recall = self
             .browsing
@@ -121,8 +101,6 @@ impl Editor {
         self.browsing = None;
         self.stash = None;
     }
-
-    // ---- boundaries -----------------------------------------------------
 
     fn prev(&self, i: usize) -> usize {
         let mut i = i.min(self.text.len());
@@ -166,14 +144,8 @@ impl Editor {
         self.text[i..].chars().next()
     }
 
-    // ---- movement -------------------------------------------------------
-
-    // Movement does not end history browsing. `browsing` is documented as
-    // "`None` while editing", and moving the cursor is not editing — the four
-    // motions below never cleared it, and these two agreeing with them is what
-    // keeps the parked draft one `C-n` away. Clearing it here took that away:
-    // `history_next` returns early without a `browsing` index, so `C-n`
-    // answered with nothing at all.
+    // Movement does not end history browsing: the parked draft must stay
+    // reachable by `C-n`.
     pub fn left(&mut self) {
         self.cursor = self.prev(self.cursor);
     }
@@ -192,10 +164,8 @@ impl Editor {
         self.cursor = self.line_end();
     }
 
-    /// Up: to the row above, at the same column counted in characters, or at
-    /// that row's end if it is shorter. `false` on the first row, where there
-    /// is no row to go to — the caller falls back to the history there, as
-    /// fish and readline's multi-line mode do.
+    /// Up: the row above, at the same character column or its end. `false` on
+    /// the first row; the caller then falls back to history.
     pub fn up(&mut self) -> bool {
         let start = self.line_start();
         if start == 0 {
@@ -222,7 +192,6 @@ impl Editor {
         true
     }
 
-    /// The byte index of character `col` in the row `start..end`, or `end`.
     fn at_column(&self, start: usize, end: usize, col: usize) -> usize {
         self.text[start..end]
             .char_indices()
@@ -255,21 +224,13 @@ impl Editor {
         self.cursor = i;
     }
 
-    // ---- editing --------------------------------------------------------
-
     const fn browsing_off(&mut self) {
         self.browsing = None;
     }
 
-    /// Delete `start..end` and leave the cursor where the text was, ending
-    /// history browsing — but only if there was anything there to delete.
-    ///
-    /// The invariant is that *editing* ends browsing, not that pressing an
-    /// edit key does. Every kill below can be aimed at an empty range, and
-    /// `history_prev` parks the cursor at `text.len()`, which is exactly where
-    /// `C-k` and `M-d` have nothing to take. Clearing `browsing` there changed
-    /// the screen not at all and stranded the draft: `history_next` returns
-    /// early without a `browsing` index, so `C-n` answered with nothing.
+    /// Deletes `start..end` and leaves the cursor at `start`. Ends browsing only
+    /// when something was deleted: a kill aimed at an empty range is no edit, and
+    /// ending browsing there would strand the parked draft.
     fn kill_range(&mut self, start: usize, end: usize) {
         if start >= end {
             return;
@@ -285,14 +246,10 @@ impl Editor {
         self.browsing_off();
     }
 
-    /// A bracketed paste, arriving as one string rather than as keys.
-    ///
-    /// Line endings are normalised to `\n` — a terminal sends `\r` for the
-    /// Enter inside a paste, and CRLF text keeps both — and every other control
-    /// character except the tab is dropped: an escape sequence copied out of a
-    /// terminal has no business in a comment the agent will read as markdown.
-    /// Like any insert it ends history browsing, but only if something was
-    /// actually inserted.
+    /// A bracketed paste, arriving as one string. Line endings become `\n` (a
+    /// terminal sends `\r` for Enter inside a paste, and CRLF keeps both). Control
+    /// characters other than tab are dropped: an escape sequence copied from a
+    /// terminal does not belong in a comment the agent reads as markdown.
     pub fn paste(&mut self, s: &str) {
         let clean: String = s
             .replace("\r\n", "\n")
@@ -366,8 +323,6 @@ impl Editor {
         self.kill_range(start, end);
     }
 
-    // ---- history --------------------------------------------------------
-
     /// `C-p`
     pub fn history_prev(&mut self) {
         if self.history.is_empty() {
@@ -375,14 +330,9 @@ impl Editor {
         }
         let i = match self.browsing {
             None => {
-                // Park the draft — but only if the buffer still *is* the
-                // draft. After an edit to a recalled comment `browsing` is
-                // `None` again while the slot is still full, and what is on
-                // screen is that comment, not anything the user composed.
-                // Stashing it here overwrote the draft with an entry the
-                // history already holds, and `C-n` handed that back instead:
-                // one `C-p`, one keystroke, one more `C-p` and the draft was
-                // gone with no key left to reach it.
+                // Park only if the buffer is the draft. After an edit to a recalled
+                // entry, browsing is off but the slot is full, and the screen shows
+                // that entry: parking it would overwrite the draft.
                 if self.stash.is_none() {
                     self.stash = Some(self.text.clone());
                 }
@@ -421,7 +371,6 @@ mod tests {
         e
     }
 
-    /// Render as `text` with `|` marking the cursor, for readable assertions.
     fn show(e: &Editor) -> String {
         let mut s = e.text.clone();
         s.insert(e.cursor, '|');
@@ -596,12 +545,6 @@ mod tests {
         assert_eq!(e.text(), "draft");
     }
 
-    /// `left`/`right` cancelled browsing; `home`, `end`, `word_left` and
-    /// `word_right` did not. Since `history_next` returns early without a
-    /// `browsing` index, one `C-f` while browsing made the stashed draft
-    /// unreachable by any key, and the next `C-p` overwrote the stash with
-    /// whatever was on display — so the draft was gone for good. These are the
-    /// keys sitting immediately next to the recall keys.
     #[test]
     fn a_cursor_motion_does_not_throw_away_the_stashed_draft() {
         for motion in [
@@ -625,14 +568,7 @@ mod tests {
         }
     }
 
-    /// The other half of the same invariant. A kill aimed at an empty range
-    /// deletes nothing and redraws the same screen, so it is not an edit — but
-    /// all five kills cleared `browsing` unconditionally, and `history_prev`
-    /// leaves the cursor at `text.len()`, which is precisely where `C-k` and
-    /// `M-d` have nothing to take. `backspace` and `delete_forward` were the
-    /// only two that already returned early. Each pair below is a real key
-    /// sequence: the cursor sits where the recall put it, or on the line start
-    /// after a `C-a`.
+    /// The cursor sits where recall left it, or at line start after `C-a`.
     #[test]
     fn a_kill_that_kills_nothing_does_not_throw_away_the_stashed_draft() {
         let home = Editor::home as fn(&mut Editor);
@@ -666,9 +602,6 @@ mod tests {
         }
     }
 
-    /// …and a kill that does kill still ends browsing, so `C-n` restores
-    /// nothing behind the user's back. This is the line the guard must not
-    /// move: every one of these leaves visibly different text.
     #[test]
     fn a_kill_that_kills_something_still_ends_browsing() {
         for (name, kill) in [
@@ -693,7 +626,6 @@ mod tests {
             assert_eq!(e.text(), after, "{name} left browsing on");
         }
 
-        // `M-d` needs the cursor before the word rather than after it.
         let mut e = Editor::default();
         e.set("old comment");
         e.submit();
@@ -731,21 +663,11 @@ mod tests {
         e.history_prev();
         assert_eq!(e.text(), "old");
         e.insert('!');
-        e.history_next(); // no longer browsing, so nothing is restored
+        e.history_next();
         assert_eq!(e.text(), "old!");
     }
 
-    /// The draft slot, and the reason it is a slot rather than "whatever was in
-    /// the buffer last time browsing started". `history_prev` stashed
-    /// `self.text` on every entry with `browsing == None`, which is also the
-    /// state one keystroke into an edit of a recalled comment — so the second
-    /// `C-p` parked that comment over the draft, and `C-n` handed it straight
-    /// back as if it were the user's own line:
-    ///
-    ///     "my draft" -> C-p -> "!" -> C-p -> C-n     used to yield "old!"
-    ///
-    /// with the draft gone and no key left to reach it. The slot now belongs to
-    /// the draft alone: it is filled once, by the `C-p` that parks it.
+    /// The slot belongs to the draft alone: it is filled once, by the `C-p` that parks it.
     #[test]
     fn an_edit_to_a_recalled_comment_never_takes_the_drafts_slot() {
         let mut e = Editor::default();
@@ -762,8 +684,6 @@ mod tests {
         assert_eq!(e.text(), "my draft", "the draft was overwritten");
     }
 
-    /// Restoring the draft empties the slot, so the next walk parks the line as
-    /// it stands now rather than handing back a stale copy of it.
     #[test]
     fn the_draft_slot_is_refilled_by_the_next_walk_through_the_history() {
         let mut e = Editor::default();
@@ -788,11 +708,6 @@ mod tests {
         assert_eq!(e.text(), "draft one!");
     }
 
-    /// The half that is deliberately *not* kept. An edit to a recalled comment
-    /// has no slot of its own — walking away with `C-p` discards it, and the
-    /// walk restarts from the newest entry rather than resuming where the edit
-    /// happened. Both are simplifications a full readline would not make; they
-    /// cost an edit that is still on screen, not a draft that is not.
     #[test]
     fn walking_away_from_an_edited_comment_discards_the_edit() {
         let mut e = Editor::default();
@@ -815,8 +730,6 @@ mod tests {
         assert!(!e.history.iter().any(|h| h == "first!"));
     }
 
-    /// A paste is text, whatever it contains: its line breaks become rows, not
-    /// Enter, and it lands at the cursor as one insertion.
     #[test]
     fn a_paste_inserts_at_the_cursor_with_its_line_breaks_normalised() {
         let mut e = ed("see: .", 5);
@@ -830,8 +743,6 @@ mod tests {
         assert_eq!(show(&e), "a[31mb\tü|");
     }
 
-    /// An empty paste is not an edit, so it cannot strand a parked draft —
-    /// the same rule the kill keys follow.
     #[test]
     fn an_empty_paste_does_not_end_history_browsing() {
         let mut e = Editor::default();
@@ -849,8 +760,6 @@ mod tests {
         assert_eq!(e.text(), "old!", "a real paste is an edit");
     }
 
-    /// Esc threw a draft away for good. Now it is the newest history entry,
-    /// line breaks and all, one `C-p` away in the next comment.
     #[test]
     fn a_cancelled_draft_is_one_recall_away() {
         let mut e = Editor::default();
@@ -866,10 +775,6 @@ mod tests {
         assert_eq!(e.text(), "older", "the cancelled draft displaced history");
     }
 
-    /// Cancelling while a recalled entry is on screen: the draft parked behind
-    /// it is what the user composed, and it is kept; the recalled entry is
-    /// already in the history and is not added twice. An *edited* recall is
-    /// composition too, and is kept after the draft.
     #[test]
     fn cancelling_a_recall_keeps_the_parked_draft_not_a_duplicate() {
         let mut e = Editor::default();
@@ -895,8 +800,6 @@ mod tests {
         );
     }
 
-    /// Nothing composed, nothing kept: a blank buffer, an untouched recall of
-    /// the newest entry, and a repeat of it all leave the history as it was.
     #[test]
     fn cancelling_nothing_keeps_nothing() {
         let mut e = Editor::default();
@@ -911,8 +814,6 @@ mod tests {
         assert_eq!(e.history, ["same"]);
     }
 
-    /// Up/Down keep the column, clamp to a shorter row, count characters
-    /// rather than bytes, and report `false` at the edges instead of moving.
     #[test]
     fn up_and_down_move_between_rows_and_stop_at_the_edges() {
         let mut e = ed("first row\nab\nthird row", 21); // "third ro|w"
@@ -938,7 +839,6 @@ mod tests {
         assert!(e.up());
         assert_eq!(show(&e), "äö|x\nabc");
 
-        // Empty rows are rows.
         let mut e = ed("a\n\nb", 4);
         assert!(e.up());
         assert_eq!(show(&e), "a\n|\nb");
