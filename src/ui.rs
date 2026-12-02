@@ -291,7 +291,7 @@ fn line_marks(
 
 fn draw_source(f: &mut Frame, area: Rect, app: &mut App, scroll: &mut Anchor) {
     let viewport = area.height.saturating_sub(2) as usize;
-    app.viewport = viewport;
+    app.geometry.viewport = viewport;
 
     let current = app.current_block();
     let sel_style = Style::default().bg(Color::Indexed(238)).fg(Color::White);
@@ -319,7 +319,7 @@ fn draw_source(f: &mut Frame, area: Rect, app: &mut App, scroll: &mut Anchor) {
     // Published before anything reads row space: `line_rows` wraps to this, so
     // the anchor, the cursor row and the paging step are all computed against
     // the width actually on screen this frame.
-    app.body_width = body_w;
+    app.geometry.body_width = std::num::NonZeroUsize::new(body_w);
     keep_cursor_visible(app, scroll, viewport);
 
     // Rendered here rather than at the top of the function: the bottom border
@@ -1065,7 +1065,7 @@ fn draw_peek(f: &mut Frame, area: Rect, app: &mut App) {
     let inner = block.inner(popup);
 
     let rows = wrap(&text, usize::from(inner.width));
-    app.peek_rows = rows.len();
+    app.geometry.peek_rows = rows.len();
     let Overlay::Peek { scroll } = app.overlay else {
         return;
     };
@@ -3051,7 +3051,7 @@ mod tests {
         assert!(screen.contains("peek: paragraph"), "{screen}");
         // the tail of the 200-column line is on screen, which is the point
         assert!(screen.contains("at the end."), "{screen}");
-        assert!(app.peek_rows > 1, "text should have wrapped");
+        assert!(app.geometry.peek_rows > 1, "text should have wrapped");
     }
 
     #[test]
@@ -3378,7 +3378,7 @@ mod tests {
         assert_eq!(
             app.overlay,
             Overlay::Peek {
-                scroll: app.peek_rows - 1
+                scroll: app.geometry.peek_rows - 1
             }
         );
         for _ in 0..50 {

@@ -12,6 +12,7 @@
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
+use std::num::NonZeroUsize;
 use std::rc::Rc;
 
 use serde::Serialize;
@@ -186,6 +187,39 @@ pub enum Exit {
     Abort,
 }
 
+/// The terminal geometry, published by the renderer each frame: only it knows
+/// the terminal size, and motions read what it last wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Geometry {
+    /// Source rows currently visible; paging keys read it.
+    pub viewport: usize,
+    /// Cells the body column is wide. `None` until the first frame, and `None`
+    /// is how `wrap_source` is told not to wrap and `Tables::pads` not to
+    /// align — so every row-addressed motion degrades to line-addressed before
+    /// any geometry is known, which is what the headless tests exercise.
+    pub body_width: Option<NonZeroUsize>,
+    /// Rows the peeked text wraps to at the current width.
+    pub peek_rows: usize,
+}
+
+impl Geometry {
+    /// `body_width` in the convention `wrap_source` and `Tables::pads` take,
+    /// where zero means "do not wrap / do not align".
+    pub fn wrap_width(self) -> usize {
+        self.body_width.map_or(0, NonZeroUsize::get)
+    }
+}
+
+impl Default for Geometry {
+    fn default() -> Self {
+        Self {
+            viewport: 20,
+            body_width: None,
+            peek_rows: 0,
+        }
+    }
+}
+
 pub struct App {
     pub path: String,
     /// Overrides `path` everywhere a human reads it. A launcher that opens a
@@ -215,14 +249,10 @@ pub struct App {
     last_comment: Option<String>,
     pub status: String,
     pub exit: Exit,
-    /// Source rows currently visible. Owned by the renderer, which is the only
-    /// thing that knows the terminal size; paging keys read it.
-    pub viewport: usize,
+    /// What the renderer last measured. See `Geometry`.
+    pub geometry: Geometry,
     /// Which overlay covers the source view, if any, and its scroll.
     pub overlay: Overlay,
-    /// Rows the peeked text wraps to at the current width. Published by the
-    /// renderer for the same reason `viewport` is: only it knows the geometry.
-    pub peek_rows: usize,
     /// Render the source legibly rather than literally: soft wrap, and tables
     /// aligned by padding. Off means the old behaviour — lines run past the
     /// right edge with a marker to say so, and every cell on screen is a byte
@@ -232,12 +262,6 @@ pub struct App {
     /// bytes or at something readable", and a half-pretty third mode would be
     /// a state nobody asked for.
     pub pretty: bool,
-    /// Cells the body column is wide, published by the renderer. Zero until the
-    /// first frame, and zero is also how `wrap_source` is told not to wrap and
-    /// how `Tables::pads` is told not to align — so every row-addressed motion
-    /// degrades to line-addressed before any geometry is known, which is what
-    /// the headless tests exercise.
-    pub body_width: usize,
     /// Alignment padding per line. Depends on every row of a table but on
     /// nothing about the terminal, so it is computed once here and the width
     /// only decides whether to use it.
@@ -261,7 +285,7 @@ pub struct App {
 /// "the row index of line N" is a caller that should be walking instead.
 ///
 /// Keyed by the two things a row count depends on. The source never changes —
-/// there is no editing — so `body_width` and `pretty` are the whole of the
+/// there is no editing — so `geometry.body_width` and `pretty` are the whole of the
 /// invalidation, and `sync` is the only place that reconciles them. Measured on
 /// a 422 KB, 5,959-line markdown file: a full rebuild is ~3 ms against the
 /// ~20 ms `App::open` already spends parsing it, and it happens on a resize or
@@ -307,7 +331,7 @@ type Wrapped = Rc<(Vec<Row>, usize)>;
 /// `RefCell` — every borrow is local to `get` and never held across a call.
 ///
 /// The key is the whole of what a line's rows depend on: the source never
-/// changes, and `line_rows` reads nothing else but `body_width` and `pretty`.
+/// changes, and `line_rows` reads nothing else but `geometry.body_width` and `pretty`.
 #[derive(Default)]
 struct WrapCache(RefCell<Vec<(usize, usize, bool, Wrapped)>>);
 
@@ -617,11 +641,9 @@ impl App {
             last_comment: None,
             status: String::new(),
             exit: Exit::Running { armed: false },
-            viewport: 20,
+            geometry: Geometry::default(),
             overlay: Overlay::None,
-            peek_rows: 0,
             pretty: true,
-            body_width: 0,
             tables,
             rows: RowIndex::new(),
             wrapped: WrapCache::default(),
@@ -657,14 +679,18 @@ impl App {
     fn wrapped_rows(&self, line: usize) -> Wrapped {
         let len = self.line_text(line).len();
         self.wrapped
-            .get(line, self.body_width, self.pretty, len, || {
+            .get(line, self.geometry.wrap_width(), self.pretty, len, || {
                 let text = self.display_line(line);
                 if self.pretty {
-                    if let Some(pads) = self.tables.pads(line, self.body_width) {
+                    if let Some(pads) = self.tables.pads(line, self.geometry.wrap_width()) {
                         return (vec![table::row(text.len(), pads)], 0);
                     }
                 }
-                let width = if self.pretty { self.body_width } else { 0 };
+                let width = if self.pretty {
+                    self.geometry.wrap_width()
+                } else {
+                    0
+                };
                 wrap::wrap_source(&text, width)
             })
     }
@@ -681,7 +707,7 @@ impl App {
     /// and the only way to make that unrepresentable is to leave no way to read
     /// the index without reconciling it first.
     fn sync_rows(&mut self) {
-        if self.rows.width == self.body_width
+        if self.rows.width == self.geometry.wrap_width()
             && self.rows.pretty == self.pretty
             && !self.rows.prefix.is_empty()
         {
@@ -695,7 +721,7 @@ impl App {
             prefix.push(at);
         }
         self.rows = RowIndex {
-            width: self.body_width,
+            width: self.geometry.wrap_width(),
             pretty: self.pretty,
             prefix,
         };
@@ -1084,7 +1110,7 @@ impl App {
     /// Page the cursor. `dir` is +1 down / -1 up; a full page keeps two lines
     /// of overlap the way vim's C-f does, so you never lose your place.
     pub fn page(&mut self, dir: isize, half: bool) {
-        let v = self.viewport.max(1);
+        let v = self.geometry.viewport.max(1);
         let step = if half {
             (v / 2).max(1)
         } else {
@@ -1093,7 +1119,7 @@ impl App {
         // `viewport` counts rows, so a page is a page of rows. Paging by lines
         // while wrapping would overshoot by the amplification factor — 1.307x
         // across the corpus, and far more inside a table.
-        if self.pretty && self.body_width > 0 {
+        if self.pretty && self.geometry.body_width.is_some() {
             self.drop_region();
             let here = Anchor {
                 line: self.cursor.line,
@@ -1171,7 +1197,7 @@ impl App {
         if let Overlay::Peek { scroll } = &mut self.overlay {
             *scroll = scroll
                 .saturating_add_signed(delta)
-                .min(self.peek_rows.saturating_sub(1));
+                .min(self.geometry.peek_rows.saturating_sub(1));
         }
     }
 
@@ -1836,7 +1862,7 @@ Use `parse_document` and the [comrak docs](https://docs.rs) here.
     fn paging_moves_by_half_and_whole_viewports() {
         let src: String = (1..=200).map(|i| format!("line {i}\n")).collect();
         let mut a = App::open("big.md".into(), &src, Format::Markdown);
-        a.viewport = 20;
+        a.geometry.viewport = 20;
         a.cursor = Pos::new(1, 1);
 
         a.page(1, true); // C-d
@@ -1862,7 +1888,7 @@ Use `parse_document` and the [comrak docs](https://docs.rs) here.
     #[test]
     fn move_row_walks_inside_a_line_while_move_line_steps_over_it() {
         let mut a = App::open("w.md".into(), &wide_doc(3), Format::Markdown);
-        a.body_width = 20;
+        a.geometry.body_width = NonZeroUsize::new(20);
         let (rows, _) = a.line_rows(1);
         assert!(rows.len() >= 4, "line did not wrap: {} rows", rows.len());
 
@@ -2511,7 +2537,7 @@ Use `parse_document` and the [comrak docs](https://docs.rs) here.
         // fixture that stops wrapping fails instead of going quiet.
         for width in [20usize, 42, 64] {
             let mut a = App::open("w.md".into(), doc, Format::Markdown);
-            a.body_width = width;
+            a.geometry.body_width = NonZeroUsize::new(width);
 
             for line in 1..=a.line_count() {
                 let (rows, _) = a.line_rows(line);
@@ -2603,7 +2629,7 @@ Use `parse_document` and the [comrak docs](https://docs.rs) here.
                 // mode's "do not wrap" and the whole of raw mode.
                 let mut tallest = 1;
                 for width in 0..=80 {
-                    a.body_width = width;
+                    a.geometry.body_width = NonZeroUsize::new(width);
                     for line in 1..=a.line_count() {
                         let (rows, _) = a.line_rows(line);
                         tallest = tallest.max(rows.len());
@@ -2638,7 +2664,7 @@ Use `parse_document` and the [comrak docs](https://docs.rs) here.
                 // …and the motion that reads it. Fewer widths: this walks every
                 // row of every line, so it is quadratic in the pane's height.
                 for width in [0usize, 1, 2, 3, 5, 8, 13, 20, 31, 39, 55, 72] {
-                    a.body_width = width;
+                    a.geometry.body_width = NonZeroUsize::new(width);
                     for line in 1..=a.line_count() {
                         let (rows, _) = a.line_rows(line);
                         for row in 0..rows.len() {
@@ -2689,8 +2715,8 @@ Use `parse_document` and the [comrak docs](https://docs.rs) here.
     #[test]
     fn paging_counts_rows_not_lines_when_wrapped() {
         let mut a = App::open("w.md".into(), &wide_doc(50), Format::Markdown);
-        a.body_width = 20;
-        a.viewport = 20;
+        a.geometry.body_width = NonZeroUsize::new(20);
+        a.geometry.viewport = 20;
         a.cursor = Pos::new(1, 1);
 
         a.page(1, true); // half a viewport: 10 rows, not 10 lines
@@ -2704,7 +2730,7 @@ Use `parse_document` and the [comrak docs](https://docs.rs) here.
         // …and off it does the old thing, exactly.
         let mut b = App::open("w.md".into(), &wide_doc(50), Format::Markdown);
         b.pretty = false;
-        b.viewport = 20;
+        b.geometry.viewport = 20;
         b.cursor = Pos::new(1, 1);
         b.page(1, true);
         assert_eq!(b.cursor.line, 11);
@@ -2716,7 +2742,7 @@ Use `parse_document` and the [comrak docs](https://docs.rs) here.
     fn row_walking_terminates_on_a_pathologically_tall_line() {
         let src = format!("short\n{}\nshort\n", "x ".repeat(20_000));
         let mut a = App::open("huge.md".into(), &src, Format::Markdown);
-        a.body_width = 40;
+        a.geometry.body_width = NonZeroUsize::new(40);
         assert!(a.row_count(2) > 900, "expected a very tall line");
 
         // Off the top of it and back, without walking every row in between.
@@ -2752,7 +2778,7 @@ short
         for width in [0usize, 20, 40, 87] {
             for pretty in [true, false] {
                 let mut a = App::open("w.md".into(), src, Format::Markdown);
-                a.body_width = width;
+                a.geometry.body_width = NonZeroUsize::new(width);
                 a.pretty = pretty;
 
                 let mut at = Anchor::default();
@@ -2787,9 +2813,9 @@ short
         let src = format!("# H\n\n{}\n", "word ".repeat(60));
         let mut a = App::open("w.md".into(), &src, Format::Markdown);
 
-        a.body_width = 0;
+        a.geometry.body_width = NonZeroUsize::new(0);
         let unwrapped = a.total_rows();
-        a.body_width = 40;
+        a.geometry.body_width = NonZeroUsize::new(40);
         let wrapped = a.total_rows();
         assert!(
             wrapped > unwrapped + 5,
@@ -2842,7 +2868,7 @@ https://example.dev/a/very/long/path in it as well.
 ";
         let mut a = App::open("t.md".into(), src, Format::Markdown);
         for width in [0usize, 12, 39, 60, 200] {
-            a.body_width = width;
+            a.geometry.body_width = NonZeroUsize::new(width);
             for line in 1..=a.line_count() {
                 let text = a.display_line(line);
                 let (rows, _) = a.line_rows(line);
@@ -2877,7 +2903,7 @@ https://example.dev/a/very/long/path in it as well.
         let src = "| id | description | ok |\n|---|---|---|\n| 1 | short | y |\n";
         let mut a = App::open("t.md".into(), src, Format::Markdown);
         for width in 1..=80 {
-            a.body_width = width;
+            a.geometry.body_width = NonZeroUsize::new(width);
             for line in 1..=3 {
                 let (rows, _) = a.line_rows(line);
                 let padded = rows
@@ -2896,13 +2922,13 @@ https://example.dev/a/very/long/path in it as well.
         a.cursor = Pos::new(1, 1);
 
         // a degenerate viewport must still advance by at least one line
-        a.viewport = 0;
+        a.geometry.viewport = 0;
         a.page(1, true);
         assert_eq!(a.cursor.line, 2);
         a.page(1, false);
         assert_eq!(a.cursor.line, 3);
 
-        a.viewport = 20;
+        a.geometry.viewport = 20;
         for _ in 0..10 {
             a.page(1, false);
         }
@@ -4134,7 +4160,7 @@ Say the word and I will implement any tier.
         let mut a = tex();
         assert!(!a.blocks.iter().any(|b| b.kind.label() == "table-row"));
         for width in 1..=60 {
-            a.body_width = width;
+            a.geometry.body_width = NonZeroUsize::new(width);
             for line in 1..=a.line_count() {
                 let (rows, _) = a.line_rows(line);
                 assert!(

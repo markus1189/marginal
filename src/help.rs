@@ -140,7 +140,7 @@ fn fitting(choices: &[String], width: usize) -> String {
 /// Draw the overlay centred on `area`, clamping the help overlay's scroll to what
 /// the rows at this size allow. The scroll is clamped here and not in `App`
 /// because only the renderer knows how many rows there are — the same reason
-/// `peek_rows` is published by the peek overlay.
+/// `Geometry::peek_rows` is published by the peek overlay.
 pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
     let Overlay::Help { scroll } = app.overlay else {
         return;

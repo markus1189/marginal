@@ -1572,7 +1572,7 @@ mod tests {
         let mut app = App::open("t.md".into(), DOC, Format::Markdown);
         handle_key(&mut app, key('z', KeyModifiers::NONE));
         assert!(matches!(app.overlay, Overlay::Peek { .. }), "setup failed");
-        app.peek_rows = 10;
+        app.geometry.peek_rows = 10;
         app
     }
 
@@ -1708,7 +1708,7 @@ mod tests {
                 KeyModifiers::CONTROL | KeyModifiers::ALT,
             ] {
                 let mut app = App::open("t.md".into(), &doc, Format::Markdown);
-                app.viewport = 10;
+                app.geometry.viewport = 10;
                 app.move_line(40);
                 let start = app.cursor.line;
                 handle_key(&mut app, key(c, m));
