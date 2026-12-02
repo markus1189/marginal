@@ -1,18 +1,11 @@
-//! Which backend owns a file, and the one place that decides.
-//!
-//! A backend is the code that produces what everything downstream consumes: a
-//! flat unit list, a containment tree and per-line marks. `blocks::questions` is
-//! not one of them on purpose: it reads the tree, so it is written once for
-//! every backend.
-//!
-//! Two backends today. `blocks` is markdown, through comrak, and is the only
-//! thing in the crate that knows comrak exists. `plain` knows nothing at all.
+//! The one place that decides which backend owns a file. `blocks::questions` is
+//! not a backend method: it reads the tree, so every backend gets it.
 
 use crate::blocks::{Block, TreeNode};
 use crate::highlight::LineMarks;
 use crate::{blocks, highlight, plain};
 
-/// Offered in the usage text and the typo message. `from_name` must accept each.
+/// `from_name` must accept each.
 pub const NAMES: [&str; 2] = ["markdown", "plain"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -23,20 +16,14 @@ pub enum Format {
 }
 
 impl Format {
-    /// The format a path's extension claims, and `Plain` for every extension no
-    /// backend claims, including none at all.
+    /// The format a path's extension claims; `Plain` for every extension no
+    /// backend claims, including none.
     ///
-    /// Markdown is claimed, not defaulted to. A `.tex` file parsed as markdown
-    /// is a wrong parse, not a degraded one: `#` starts no LaTeX heading and `_`
-    /// marks no emphasis, so comments land on lines the reviewer never selected.
+    /// Markdown is claimed, not defaulted to: a `.tex` parsed as markdown is a
+    /// wrong parse, not a degraded one, so comments land on lines never selected.
     ///
-    /// Extension only, never content sniffing: a `.tex` file that looks like a
-    /// markdown list is still LaTeX, and a heuristic that disagreed would be
-    /// unpredictable exactly where it mattered. `--format` overrides this, and is
-    /// the answer for a file with no extension.
-    ///
-    /// `.mdx` is not claimed: comrak would read its JSX as HTML blocks and its
-    /// expressions as text.
+    /// Extension only, never content: a sniffing heuristic would disagree
+    /// unpredictably exactly where it mattered.
     pub fn of_path(path: &str) -> Self {
         let ext = std::path::Path::new(path)
             .extension()
@@ -71,9 +58,8 @@ impl Format {
         }
     }
 
-    /// Takes the tree the caller already built rather than parsing again: the
-    /// markdown marks come from that tree, and a second parse could disagree
-    /// with the spans everything else uses.
+    /// Takes the caller's tree: a second parse could disagree with the spans
+    /// everything else uses.
     pub fn marks(self, tree: &TreeNode, src: &str) -> Vec<LineMarks> {
         match self {
             Self::Markdown => highlight::marks(tree, src),
