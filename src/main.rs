@@ -562,8 +562,7 @@ struct Tty {
     events: mpsc::Receiver<io::Result<Event>>,
 }
 
-/// Ignores every error: it runs on a dying terminal too.
-fn restore_tty() {
+fn restore_tty_best_effort() {
     use crossterm::{cursor::Show, event::DisableBracketedPaste, terminal::LeaveAlternateScreen};
     let _ = crossterm::terminal::disable_raw_mode();
     let _ = crossterm::execute!(
@@ -580,7 +579,7 @@ impl Tty {
         // Restore before the default hook prints, or a panic lands on the alternate screen.
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            restore_tty();
+            restore_tty_best_effort();
             hook(info);
         }));
         let setup = || {
@@ -588,7 +587,7 @@ impl Tty {
             crossterm::execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
             ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(io::stdout()))
         };
-        let terminal = setup().inspect_err(|_| restore_tty())?;
+        let terminal = setup().inspect_err(|_| restore_tty_best_effort())?;
         Ok(Self {
             terminal: std::mem::ManuallyDrop::new(terminal),
             scroll: app::Anchor::default(),
@@ -599,7 +598,7 @@ impl Tty {
 
 impl Drop for Tty {
     fn drop(&mut self) {
-        restore_tty();
+        restore_tty_best_effort();
     }
 }
 
