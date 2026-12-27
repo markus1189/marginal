@@ -731,8 +731,7 @@ impl App {
         match self.sel {
             Sel::Here => self
                 .current_block()
-                .map(|i| self.doc.blocks[i].kind.label().to_string())
-                .unwrap_or_default(),
+                .map_or_default(|i| self.doc.blocks[i].kind.label().to_string()),
             Sel::Blocks { anchor } => match self.current_block() {
                 Some(cur) if cur != anchor => {
                     let (a, b) = (anchor.min(cur), anchor.max(cur));
@@ -750,8 +749,7 @@ impl App {
                 let stack = self.stack();
                 stack
                     .get(depth.min(stack.len().saturating_sub(1)))
-                    .map(|(k, _)| (*k).to_string())
-                    .unwrap_or_default()
+                    .map_or_default(|(k, _)| (*k).to_string())
             }
         }
     }
@@ -999,7 +997,7 @@ impl App {
 
     /// The text the peek overlay shows: exactly what would be quoted.
     pub fn peek_text(&self) -> String {
-        self.selection().map(|s| self.slice(s)).unwrap_or_default()
+        self.selection().map_or_default(|s| self.slice(s))
     }
 
     pub fn begin_comment(&mut self) {

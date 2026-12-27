@@ -179,16 +179,12 @@ fn line_marks(
     sel_style: Style,
     cur_style: Style,
 ) -> Vec<(usize, usize, Style)> {
-    let mut marks: Vec<(usize, usize, Style)> = app
-        .doc()
-        .marks
-        .get(lineno - 1)
-        .map(|row| {
+    let mut marks: Vec<(usize, usize, Style)> =
+        app.doc().marks.get(lineno - 1).map_or_default(|row| {
             row.iter()
                 .map(|(a, b, tag)| (*a, *b, syntax_style(tag)))
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     // Drawn as a tile, not a character, so it cannot pass for file text.
     let raw = app.line_text(lineno);
