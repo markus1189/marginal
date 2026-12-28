@@ -42,7 +42,7 @@ jobs:
     - name: update and verify
       run: |
         nix flake update
-        nix flake check --print-build-logs
+        nix flake check --keep-going --print-build-logs
     # Only an unchanged lock file is "nothing to do". This used to be
     # `git commit … && git push origin || echo "nothing to do"`, where the
     # echo also caught a failed commit and a rejected push (main moved while

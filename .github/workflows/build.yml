@@ -30,4 +30,4 @@ jobs:
     #
     # Each check is a separate derivation over its own fileset, so nix runs
     # them in parallel and skips the ones no file in the push could affect.
-    - run: nix flake check --print-build-logs
+    - run: nix flake check --keep-going --print-build-logs
